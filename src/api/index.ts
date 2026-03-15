@@ -1,0 +1,2142 @@
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { streamText, generateText } from "ai";
+import { createOpenAI } from "@ai-sdk/openai";
+import { drizzle } from "drizzle-orm/d1";
+import * as schema from "./database/schema";
+import { createAuth } from "./auth";
+import { authMiddleware, authenticatedOnly, rolesRequired } from "./middleware/auth";
+import { eq, desc, and, like, sql, count } from "drizzle-orm";
+import { nanoid } from "nanoid";
+
+type Env = { DB: D1Database; BETTER_AUTH_SECRET: string };
+type Variables = { user: schema.User | null; session: schema.Session | null };
+
+const app = new Hono<{ Bindings: Env; Variables: Variables }>().basePath("api");
+
+app.use(cors({ origin: "*", credentials: true }));
+app.use("*", authMiddleware);
+
+// =========================================================
+// AUTH ROUTES
+// =========================================================
+
+app.on(["GET", "POST"], "/auth/**", async (c) => {
+  const auth = createAuth(c.env, new URL(c.req.url).origin);
+  return auth.handler(c.req.raw);
+});
+
+// =========================================================
+// PING
+// =========================================================
+
+app.get("/ping", (c) => c.json({ message: `Pong! ${Date.now()}` }));
+
+// =========================================================
+// AUDIT LOG HELPER
+// =========================================================
+
+async function logAction(
+  db: ReturnType<typeof drizzle>,
+  params: {
+    userId?: string;
+    userEmail?: string;
+    action: string;
+    entity: string;
+    entityId?: string;
+    details?: string;
+    severity?: "INFO" | "WARNING" | "CRITICAL" | "ERROR";
+    ipAddress?: string;
+  }
+) {
+  await db.insert(schema.auditLog).values({
+    id: nanoid(),
+    userId: params.userId,
+    userEmail: params.userEmail,
+    action: params.action,
+    entity: params.entity,
+    entityId: params.entityId,
+    details: params.details,
+    severity: params.severity ?? "INFO",
+    ipAddress: params.ipAddress,
+    createdAt: new Date(),
+  });
+}
+
+// =========================================================
+// DASHBOARD STATS
+// =========================================================
+
+app.get("/dashboard/stats", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const [cycles, parties, persons, candidacies, polls, alerts] = await Promise.all([
+    db.select({ count: count() }).from(schema.electionCycle),
+    db.select({ count: count() }).from(schema.party).where(eq(schema.party.status, "ATIVO")),
+    db.select({ count: count() }).from(schema.person),
+    db.select({ count: count() }).from(schema.candidacy),
+    db.select({ count: count() }).from(schema.pollResearch),
+    db.select({ count: count() }).from(schema.alert).where(eq(schema.alert.read, false)),
+  ]);
+  return c.json({
+    electionCycles: cycles[0].count,
+    activeParties: parties[0].count,
+    persons: persons[0].count,
+    candidacies: candidacies[0].count,
+    pollResearches: polls[0].count,
+    unreadAlerts: alerts[0].count,
+  });
+});
+
+app.get("/dashboard/poll-trends", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const results = await db
+    .select({
+      id: schema.pollResearch.id,
+      registrationCode: schema.pollResearch.registrationCode,
+      instituteName: schema.pollResearch.instituteName,
+      actualReleaseAt: schema.pollResearch.actualReleaseAt,
+      status: schema.pollResearch.status,
+    })
+    .from(schema.pollResearch)
+    .orderBy(desc(schema.pollResearch.actualReleaseAt))
+    .limit(10);
+  return c.json(results);
+});
+
+// ─── CONSOLIDAÇÃO DE PESQUISAS PRESIDENCIAIS ──────────────────────────────────
+// Agrega todos os cenários ESTIMULADO das pesquisas de Presidente (officeId=o1)
+// calculando médias ponderadas por amostra dos indicadores-chave.
+app.get("/dashboard/presidential-consolidation", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+
+  // 1. Busca pesquisas do cargo Presidente (code=PRESIDENTE)
+  const presidentialPolls = await db
+    .select({
+      pollId: schema.pollResearch.id,
+      registrationCode: schema.pollResearch.registrationCode,
+      instituteName: schema.pollResearch.instituteName,
+      contractorName: schema.pollResearch.contractorName,
+      actualReleaseAt: schema.pollResearch.actualReleaseAt,
+      sampleSize: schema.pollResearch.sampleSize,
+      marginOfError: schema.pollResearch.marginOfError,
+      status: schema.pollResearch.status,
+    })
+    .from(schema.pollResearch)
+    .leftJoin(schema.office, eq(schema.pollResearch.officeId, schema.office.id))
+    .where(eq(schema.office.code, "PRESIDENTE"))
+    .orderBy(desc(schema.pollResearch.actualReleaseAt))
+    .limit(20);
+
+  if (presidentialPolls.length === 0) {
+    return c.json({ polls: [], candidates: [], summary: { totalPolls: 0, totalSample: 0, generalIndicators: [] } });
+  }
+
+  const pollIds = presidentialPolls.map(p => p.pollId);
+
+  // 2. Busca cenários ESTIMULADO destas pesquisas
+  const allScenarios = await db
+    .select()
+    .from(schema.pollScenario)
+    .where(and(
+      eq(schema.pollScenario.scenarioType, "ESTIMULADO"),
+      sql`${schema.pollScenario.pollResearchId} IN (${sql.join(pollIds.map(id => sql`${id}`), sql`, `)})`
+    ));
+
+  if (allScenarios.length === 0) {
+    return c.json({ polls: presidentialPolls, candidates: [], summary: { totalPolls: presidentialPolls.length, totalSample: 0, generalIndicators: [] } });
+  }
+
+  const scenarioIds = allScenarios.map(s => s.id);
+
+  // 3. Busca candidatos + indicadores de todos os cenários
+  const allCandidates = await db
+    .select()
+    .from(schema.pollScenarioCandidate)
+    .where(sql`${schema.pollScenarioCandidate.pollScenarioId} IN (${sql.join(scenarioIds.map(id => sql`${id}`), sql`, `)})`);
+
+  const allIndicatorValues = await db
+    .select({
+      pollScenarioId: schema.pollIndicatorValue.pollScenarioId,
+      pollScenarioCandidateId: schema.pollIndicatorValue.pollScenarioCandidateId,
+      value: schema.pollIndicatorValue.value,
+      indicatorCode: schema.pollIndicatorType.code,
+      indicatorLabel: schema.pollIndicatorType.label,
+      isPerCandidate: schema.pollIndicatorType.isPerCandidate,
+    })
+    .from(schema.pollIndicatorValue)
+    .leftJoin(schema.pollIndicatorType, eq(schema.pollIndicatorValue.indicatorTypeId, schema.pollIndicatorType.id))
+    .where(sql`${schema.pollIndicatorValue.pollScenarioId} IN (${sql.join(scenarioIds.map(id => sql`${id}`), sql`, `)})`);
+
+  // 4. Agrega por candidato (média ponderada pelo sampleSize da pesquisa)
+  const candidateMap: Record<string, {
+    name: string;
+    partyAcronym?: string | null;
+    partyColorHex?: string | null;
+    indicators: Record<string, { weightedSum: number; totalWeight: number; values: number[] }>;
+    tendency?: string | null;
+    pollCount: number;
+  }> = {};
+
+  for (const scenario of allScenarios) {
+    const poll = presidentialPolls.find(p => p.pollId === scenario.pollResearchId);
+    const weight = poll?.sampleSize ?? 1000;
+    const scenarioCandidates = allCandidates.filter(c => c.pollScenarioId === scenario.id);
+
+    for (const cand of scenarioCandidates) {
+      // Normaliza nome para agrupar (primeiros 8 chars uppercase)
+      const key = cand.candidateName.toUpperCase().trim().slice(0, 12);
+      if (!candidateMap[key]) {
+        candidateMap[key] = {
+          name: cand.candidateName,
+          partyAcronym: cand.partyAcronym,
+          partyColorHex: cand.partyColorHex,
+          indicators: {},
+          tendency: cand.tendency,
+          pollCount: 0,
+        };
+      }
+      candidateMap[key].pollCount++;
+      if (cand.tendency) candidateMap[key].tendency = cand.tendency;
+
+      // Agrega indicadores por candidato
+      const candIndicators = allIndicatorValues.filter(
+        iv => iv.pollScenarioCandidateId === cand.id && iv.isPerCandidate
+      );
+      for (const iv of candIndicators) {
+        const code = iv.indicatorCode ?? "UNKNOWN";
+        if (!candidateMap[key].indicators[code]) {
+          candidateMap[key].indicators[code] = { weightedSum: 0, totalWeight: 0, values: [] };
+        }
+        candidateMap[key].indicators[code].weightedSum += iv.value * weight;
+        candidateMap[key].indicators[code].totalWeight += weight;
+        candidateMap[key].indicators[code].values.push(iv.value);
+      }
+    }
+  }
+
+  // 5. Calcula médias finais
+  const candidates = Object.values(candidateMap)
+    .filter(c => c.pollCount > 0 && c.indicators["INTENCAO_VOTO"])
+    .map(c => ({
+      name: c.name,
+      partyAcronym: c.partyAcronym,
+      partyColorHex: c.partyColorHex,
+      tendency: c.tendency,
+      pollCount: c.pollCount,
+      indicators: Object.fromEntries(
+        Object.entries(c.indicators).map(([code, agg]) => [
+          code,
+          {
+            avg: agg.totalWeight > 0 ? Math.round((agg.weightedSum / agg.totalWeight) * 10) / 10 : 0,
+            min: Math.min(...agg.values),
+            max: Math.max(...agg.values),
+            count: agg.values.length,
+          },
+        ])
+      ),
+    }))
+    .sort((a, b) => (b.indicators["INTENCAO_VOTO"]?.avg ?? 0) - (a.indicators["INTENCAO_VOTO"]?.avg ?? 0));
+
+  // 6. Indicadores gerais (Branco/Nulo, Indecisos)
+  const generalMap: Record<string, { weightedSum: number; totalWeight: number; values: number[] }> = {};
+  for (const scenario of allScenarios) {
+    const poll = presidentialPolls.find(p => p.pollId === scenario.pollResearchId);
+    const weight = poll?.sampleSize ?? 1000;
+    const generalInds = allIndicatorValues.filter(iv => !iv.pollScenarioCandidateId && iv.pollScenarioId === scenario.id);
+    for (const iv of generalInds) {
+      const code = iv.indicatorCode ?? "UNKNOWN";
+      if (!generalMap[code]) generalMap[code] = { weightedSum: 0, totalWeight: 0, values: [] };
+      generalMap[code].weightedSum += iv.value * weight;
+      generalMap[code].totalWeight += weight;
+      generalMap[code].values.push(iv.value);
+    }
+  }
+  const generalIndicators = Object.entries(generalMap).map(([code, agg]) => ({
+    code,
+    label: allIndicatorValues.find(iv => iv.indicatorCode === code)?.indicatorLabel ?? code,
+    avg: agg.totalWeight > 0 ? Math.round((agg.weightedSum / agg.totalWeight) * 10) / 10 : 0,
+    min: Math.min(...agg.values),
+    max: Math.max(...agg.values),
+  }));
+
+  const totalSample = presidentialPolls.reduce((s, p) => s + (p.sampleSize ?? 0), 0);
+
+  return c.json({
+    polls: presidentialPolls,
+    candidates,
+    summary: {
+      totalPolls: presidentialPolls.length,
+      totalSample,
+      lastUpdate: presidentialPolls[0]?.actualReleaseAt,
+      generalIndicators,
+    },
+  });
+});
+
+// ─── ANÁLISE DE IA — STREAMING ────────────────────────────────────────────────
+app.post("/dashboard/ai-analysis", authenticatedOnly, async (c) => {
+  const { consolidation } = await c.req.json();
+
+  const openai = createOpenAI({
+    baseURL: c.env.AI_GATEWAY_BASE_URL,
+    apiKey: c.env.AI_GATEWAY_API_KEY,
+  });
+
+  // Monta o prompt com os dados consolidados
+  const candidateSummary = (consolidation.candidates as {
+    name: string;
+    partyAcronym?: string;
+    tendency?: string;
+    pollCount: number;
+    indicators: Record<string, { avg: number; min: number; max: number }>;
+  }[])
+    .map((c, i) => {
+      const intent = c.indicators["INTENCAO_VOTO"]?.avg ?? "—";
+      const aprv = c.indicators["APROVACAO"]?.avg ?? "—";
+      const rej = c.indicators["REJEICAO"]?.avg ?? "—";
+      const tend = c.tendency === "SUBINDO" ? "▲ em alta" : c.tendency === "CAINDO" ? "▼ em queda" : "━ estável";
+      return `${i + 1}. ${c.name} (${c.partyAcronym ?? "—"}): intenção=${intent}%, aprovação=${aprv}%, rejeição=${rej}%, tendência=${tend}, aparece em ${c.pollCount} pesquisa(s)`;
+    })
+    .join("\n");
+
+  const general = (consolidation.summary?.generalIndicators as { code: string; label: string; avg: number }[] ?? [])
+    .map(g => `  - ${g.label}: ${g.avg}%`)
+    .join("\n");
+
+  const prompt = `Você é um analista político especialista em eleições brasileiras, com amplo conhecimento do contexto eleitoral de 2026.
+
+Abaixo estão os dados consolidados das pesquisas de intenção de voto para Presidente da República, agregados de ${consolidation.summary?.totalPolls ?? 0} pesquisas registradas, com amostra total de ${(consolidation.summary?.totalSample ?? 0).toLocaleString("pt-BR")} eleitores:
+
+INTENÇÃO DE VOTO (média ponderada):
+${candidateSummary}
+
+INDICADORES GERAIS:
+${general || "  - Dados não disponíveis"}
+
+Com base nesses dados, redija uma análise política objetiva e técnica cobrindo:
+
+1. **LIDERANÇA E VANTAGEM**: Quem está na frente e qual a solidez dessa posição (margem real considerando aprovação vs rejeição)
+2. **CONDIÇÕES DE VITÓRIA NO 1° TURNO**: Qual candidato tem maior probabilidade de atingir 50%+1 dos votos válidos e por quê
+3. **CENÁRIO DE 2° TURNO**: Como se configuraria o segundo turno; quem tem mais chances e por quê (considere que indecisos e eleitores de branco/nulo tendem a se redistribuir)
+4. **RISCOS E VULNERABILIDADES**: O principal risco eleitoral de cada candidato com base em sua taxa de rejeição e tendência
+5. **CONCLUSÃO TÁTICA**: Uma avaliação sintética de 3 a 5 linhas sobre o estado atual da disputa
+
+Seja direto, técnico e sem eufemismos. Use dados para sustentar cada afirmação. Escreva em português do Brasil no estilo de um briefing de inteligência eleitoral.`;
+
+  const result = streamText({
+    model: openai.chat("anthropic/claude-haiku-4.5"),
+    messages: [{ role: "user", content: prompt }],
+    maxTokens: 1200,
+  });
+
+  return result.toTextStreamResponse();
+});
+
+app.get("/dashboard/recent-activity", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const logs = await db
+    .select()
+    .from(schema.auditLog)
+    .orderBy(desc(schema.auditLog.createdAt))
+    .limit(20);
+  return c.json(logs);
+});
+
+// =========================================================
+// ELECTION CYCLES CRUD
+// =========================================================
+
+app.get("/election-cycles", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const cycles = await db.select().from(schema.electionCycle).orderBy(desc(schema.electionCycle.electionYear));
+  return c.json(cycles);
+});
+
+app.post("/election-cycles", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.electionCycle).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "election_cycle", entityId: id, details: JSON.stringify(body) });
+  return c.json({ id }, 201);
+});
+
+app.put("/election-cycles/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.electionCycle).set(body).where(eq(schema.electionCycle.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "election_cycle", entityId: c.req.param("id"), details: JSON.stringify(body) });
+  return c.json({ success: true });
+});
+
+app.delete("/election-cycles/:id", authenticatedOnly, rolesRequired("SUPERADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.electionCycle).where(eq(schema.electionCycle.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "election_cycle", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// PARTIES CRUD
+// =========================================================
+
+app.get("/parties", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const q = c.req.query("q");
+  let query = db.select().from(schema.party).$dynamic();
+  if (q) query = query.where(like(schema.party.name, `%${q}%`));
+  const parties = await query.orderBy(schema.party.acronym);
+  return c.json(parties);
+});
+
+app.get("/parties/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const p = await db.select().from(schema.party).where(eq(schema.party.id, c.req.param("id")));
+  if (!p.length) return c.json({ error: "Não encontrado" }, 404);
+  return c.json(p[0]);
+});
+
+app.post("/parties", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.party).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "party", entityId: id, details: JSON.stringify(body) });
+  return c.json({ id }, 201);
+});
+
+app.put("/parties/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.party).set({ ...body, colorHex: body.colorHex }).where(eq(schema.party.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "party", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/parties/:id", authenticatedOnly, rolesRequired("SUPERADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.party).where(eq(schema.party.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "party", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// PERSONS CRUD
+// =========================================================
+
+app.get("/persons", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const q = c.req.query("q");
+  let query = db.select().from(schema.person).$dynamic();
+  if (q) query = query.where(like(schema.person.fullName, `%${q}%`));
+  const persons = await query.orderBy(schema.person.fullName).limit(100);
+  return c.json(persons);
+});
+
+app.get("/persons/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const p = await db.select().from(schema.person).where(eq(schema.person.id, c.req.param("id")));
+  if (!p.length) return c.json({ error: "Não encontrado" }, 404);
+  return c.json(p[0]);
+});
+
+app.post("/persons", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.person).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "person", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/persons/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.person).set({ ...body, updatedAt: new Date() }).where(eq(schema.person.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "person", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/persons/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.person).where(eq(schema.person.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "person", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// ELECTIONS CRUD
+// =========================================================
+
+app.get("/elections", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const elections = await db
+    .select({
+      id: schema.election.id,
+      electionCycleId: schema.election.electionCycleId,
+      jurisdictionId: schema.election.jurisdictionId,
+      officeId: schema.election.officeId,
+      roundNumber: schema.election.roundNumber,
+      seatsTotal: schema.election.seatsTotal,
+      electorateTotal: schema.election.electorateTotal,
+      validVotesTotal: schema.election.validVotesTotal,
+      status: schema.election.status,
+      officeName: schema.office.name,
+      officeSphere: schema.office.sphere,
+      jurisdictionName: schema.jurisdiction.name,
+    })
+    .from(schema.election)
+    .leftJoin(schema.office, eq(schema.election.officeId, schema.office.id))
+    .leftJoin(schema.jurisdiction, eq(schema.election.jurisdictionId, schema.jurisdiction.id))
+    .orderBy(desc(schema.election.id))
+    .limit(200);
+  return c.json(elections);
+});
+
+app.post("/elections", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.election).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "election", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/elections/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.election).set(body).where(eq(schema.election.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "election", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/elections/:id", authenticatedOnly, rolesRequired("SUPERADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.election).where(eq(schema.election.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "election", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// CANDIDACIES CRUD
+// =========================================================
+
+app.get("/candidacies", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const candidacies = await db
+    .select({
+      id: schema.candidacy.id,
+      ballotName: schema.candidacy.ballotName,
+      ballotNumber: schema.candidacy.ballotNumber,
+      status: schema.candidacy.status,
+      candidacyMode: schema.candidacy.candidacyMode,
+      candidacyRole: schema.candidacy.candidacyRole,
+      incumbent: schema.candidacy.incumbent,
+      totalNominalVotes: schema.candidacy.totalNominalVotes,
+      resultStatus: schema.candidacy.resultStatus,
+      personName: schema.person.fullName,
+      partyAcronym: schema.party.acronym,
+      partyColorHex: schema.party.colorHex,
+      officeName: schema.office.name,
+      electionId: schema.candidacy.electionId,
+      personId: schema.candidacy.personId,
+      partyId: schema.candidacy.partyId,
+    })
+    .from(schema.candidacy)
+    .leftJoin(schema.person, eq(schema.candidacy.personId, schema.person.id))
+    .leftJoin(schema.party, eq(schema.candidacy.partyId, schema.party.id))
+    .leftJoin(schema.election, eq(schema.candidacy.electionId, schema.election.id))
+    .leftJoin(schema.office, eq(schema.election.officeId, schema.office.id))
+    .orderBy(desc(schema.candidacy.totalNominalVotes))
+    .limit(200);
+  return c.json(candidacies);
+});
+
+app.post("/candidacies", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.candidacy).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "candidacy", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/candidacies/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.candidacy).set({ ...body, updatedAt: new Date() }).where(eq(schema.candidacy.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "candidacy", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/candidacies/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.candidacy).where(eq(schema.candidacy.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "candidacy", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// POLL INDICATOR TYPES CRUD
+// =========================================================
+
+app.get("/poll-indicator-types", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const types = await db
+    .select()
+    .from(schema.pollIndicatorType)
+    .orderBy(schema.pollIndicatorType.displayOrder, schema.pollIndicatorType.label);
+  return c.json(types);
+});
+
+app.post("/poll-indicator-types", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.pollIndicatorType).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "poll_indicator_type", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/poll-indicator-types/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.pollIndicatorType).set(body).where(eq(schema.pollIndicatorType.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "poll_indicator_type", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/poll-indicator-types/:id", authenticatedOnly, rolesRequired("SUPERADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.pollIndicatorType).where(eq(schema.pollIndicatorType.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "poll_indicator_type", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// POLL RESEARCH CRUD (com filtros avançados)
+// =========================================================
+
+app.get("/polls", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const q = c.req.query();
+  
+  let query = db
+    .select({
+      id: schema.pollResearch.id,
+      registrationCode: schema.pollResearch.registrationCode,
+      instituteName: schema.pollResearch.instituteName,
+      contractorName: schema.pollResearch.contractorName,
+      electionCycleId: schema.pollResearch.electionCycleId,
+      jurisdictionId: schema.pollResearch.jurisdictionId,
+      officeId: schema.pollResearch.officeId,
+      registeredAt: schema.pollResearch.registeredAt,
+      plannedReleaseAt: schema.pollResearch.plannedReleaseAt,
+      actualReleaseAt: schema.pollResearch.actualReleaseAt,
+      sampleSize: schema.pollResearch.sampleSize,
+      marginOfError: schema.pollResearch.marginOfError,
+      confidenceLevel: schema.pollResearch.confidenceLevel,
+      methodologySummary: schema.pollResearch.methodologySummary,
+      status: schema.pollResearch.status,
+      roundNumber: schema.pollResearch.roundNumber,
+      // joins
+      jurisdictionName: schema.jurisdiction.name,
+      jurisdictionUf: schema.jurisdiction.ufCode,
+      officeName: schema.office.name,
+      officeSphere: schema.office.sphere,
+    })
+    .from(schema.pollResearch)
+    .leftJoin(schema.jurisdiction, eq(schema.pollResearch.jurisdictionId, schema.jurisdiction.id))
+    .leftJoin(schema.office, eq(schema.pollResearch.officeId, schema.office.id))
+    .$dynamic();
+
+  const conditions = [];
+  if (q.jurisdictionId) conditions.push(eq(schema.pollResearch.jurisdictionId, q.jurisdictionId));
+  if (q.officeId) conditions.push(eq(schema.pollResearch.officeId, q.officeId));
+  if (q.status) conditions.push(eq(schema.pollResearch.status, q.status as "REGISTRADA" | "DIVULGADA" | "IMPUGNADA" | "SUSPENSA" | "CANCELADA"));
+  if (q.electionCycleId) conditions.push(eq(schema.pollResearch.electionCycleId, q.electionCycleId));
+  if (conditions.length > 0) query = query.where(and(...conditions));
+
+  const polls = await query
+    .orderBy(desc(schema.pollResearch.actualReleaseAt))
+    .limit(200);
+  return c.json(polls);
+});
+
+app.get("/polls/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const poll = await db
+    .select({
+      id: schema.pollResearch.id,
+      registrationCode: schema.pollResearch.registrationCode,
+      instituteName: schema.pollResearch.instituteName,
+      contractorName: schema.pollResearch.contractorName,
+      electionCycleId: schema.pollResearch.electionCycleId,
+      jurisdictionId: schema.pollResearch.jurisdictionId,
+      officeId: schema.pollResearch.officeId,
+      registeredAt: schema.pollResearch.registeredAt,
+      plannedReleaseAt: schema.pollResearch.plannedReleaseAt,
+      actualReleaseAt: schema.pollResearch.actualReleaseAt,
+      sampleSize: schema.pollResearch.sampleSize,
+      marginOfError: schema.pollResearch.marginOfError,
+      confidenceLevel: schema.pollResearch.confidenceLevel,
+      methodologySummary: schema.pollResearch.methodologySummary,
+      status: schema.pollResearch.status,
+      roundNumber: schema.pollResearch.roundNumber,
+      jurisdictionName: schema.jurisdiction.name,
+      jurisdictionUf: schema.jurisdiction.ufCode,
+      officeName: schema.office.name,
+    })
+    .from(schema.pollResearch)
+    .leftJoin(schema.jurisdiction, eq(schema.pollResearch.jurisdictionId, schema.jurisdiction.id))
+    .leftJoin(schema.office, eq(schema.pollResearch.officeId, schema.office.id))
+    .where(eq(schema.pollResearch.id, c.req.param("id")));
+  if (!poll.length) return c.json({ error: "Não encontrado" }, 404);
+  return c.json(poll[0]);
+});
+
+app.get("/polls/:id/results", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const results = await db
+    .select()
+    .from(schema.pollResult)
+    .where(eq(schema.pollResult.pollResearchId, c.req.param("id")))
+    .orderBy(schema.pollResult.position);
+  return c.json(results);
+});
+
+// Cenários de uma pesquisa
+app.get("/polls/:id/scenarios", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const scenarios = await db
+    .select()
+    .from(schema.pollScenario)
+    .where(eq(schema.pollScenario.pollResearchId, c.req.param("id")))
+    .orderBy(schema.pollScenario.orderIndex, schema.pollScenario.scenarioType);
+  return c.json(scenarios);
+});
+
+app.post("/polls/:id/scenarios", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.pollScenario).values({ id, pollResearchId: c.req.param("id"), ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "poll_scenario", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/polls/:pollId/scenarios/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.pollScenario).set(body).where(eq(schema.pollScenario.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "poll_scenario", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/polls/:pollId/scenarios/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  // cascade deletes candidates + values
+  const candidates = await db.select({ id: schema.pollScenarioCandidate.id })
+    .from(schema.pollScenarioCandidate)
+    .where(eq(schema.pollScenarioCandidate.pollScenarioId, c.req.param("id")));
+  for (const cand of candidates) {
+    await db.delete(schema.pollIndicatorValue).where(eq(schema.pollIndicatorValue.pollScenarioCandidateId, cand.id));
+  }
+  await db.delete(schema.pollIndicatorValue).where(eq(schema.pollIndicatorValue.pollScenarioId, c.req.param("id")));
+  await db.delete(schema.pollScenarioCandidate).where(eq(schema.pollScenarioCandidate.pollScenarioId, c.req.param("id")));
+  await db.delete(schema.pollScenario).where(eq(schema.pollScenario.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "poll_scenario", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// Candidatos de um cenário
+app.get("/scenarios/:id/candidates", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const candidates = await db
+    .select()
+    .from(schema.pollScenarioCandidate)
+    .where(eq(schema.pollScenarioCandidate.pollScenarioId, c.req.param("id")))
+    .orderBy(schema.pollScenarioCandidate.orderIndex);
+  return c.json(candidates);
+});
+
+app.post("/scenarios/:id/candidates", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.pollScenarioCandidate).values({ id, pollScenarioId: c.req.param("id"), ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "poll_scenario_candidate", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/scenarios/:scenarioId/candidates/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  await db.update(schema.pollScenarioCandidate).set(body).where(eq(schema.pollScenarioCandidate.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+app.delete("/scenarios/:scenarioId/candidates/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.pollIndicatorValue).where(eq(schema.pollIndicatorValue.pollScenarioCandidateId, c.req.param("id")));
+  await db.delete(schema.pollScenarioCandidate).where(eq(schema.pollScenarioCandidate.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+// Valores de indicadores de um cenário (leitura completa com joins)
+app.get("/scenarios/:id/indicators", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const values = await db
+    .select({
+      id: schema.pollIndicatorValue.id,
+      pollScenarioId: schema.pollIndicatorValue.pollScenarioId,
+      pollScenarioCandidateId: schema.pollIndicatorValue.pollScenarioCandidateId,
+      indicatorTypeId: schema.pollIndicatorValue.indicatorTypeId,
+      value: schema.pollIndicatorValue.value,
+      notes: schema.pollIndicatorValue.notes,
+      indicatorCode: schema.pollIndicatorType.code,
+      indicatorLabel: schema.pollIndicatorType.label,
+      indicatorValueType: schema.pollIndicatorType.valueType,
+      isPerCandidate: schema.pollIndicatorType.isPerCandidate,
+      candidateName: schema.pollScenarioCandidate.candidateName,
+      partyAcronym: schema.pollScenarioCandidate.partyAcronym,
+      partyColorHex: schema.pollScenarioCandidate.partyColorHex,
+      candidateOrder: schema.pollScenarioCandidate.orderIndex,
+    })
+    .from(schema.pollIndicatorValue)
+    .leftJoin(schema.pollIndicatorType, eq(schema.pollIndicatorValue.indicatorTypeId, schema.pollIndicatorType.id))
+    .leftJoin(schema.pollScenarioCandidate, eq(schema.pollIndicatorValue.pollScenarioCandidateId, schema.pollScenarioCandidate.id))
+    .where(eq(schema.pollIndicatorValue.pollScenarioId, c.req.param("id")))
+    .orderBy(schema.pollScenarioCandidate.orderIndex, schema.pollIndicatorType.displayOrder);
+  return c.json(values);
+});
+
+app.post("/scenarios/:id/indicators", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const rows = Array.isArray(body) ? body : [body];
+  const toInsert = rows.map((r: Record<string, unknown>) => ({ id: nanoid(), pollScenarioId: c.req.param("id"), ...r }));
+  await db.insert(schema.pollIndicatorValue).values(toInsert);
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "poll_indicator_value", entityId: c.req.param("id") });
+  return c.json({ inserted: toInsert.length }, 201);
+});
+
+app.put("/scenarios/:scenarioId/indicators/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  await db.update(schema.pollIndicatorValue).set(body).where(eq(schema.pollIndicatorValue.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+app.delete("/scenarios/:scenarioId/indicators/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.pollIndicatorValue).where(eq(schema.pollIndicatorValue.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+// Upsert em lote: salvar todos indicadores de um cenário de uma vez
+app.post("/scenarios/:id/indicators/bulk", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body: { candidateId?: string; indicatorTypeId: string; value: number; notes?: string }[] = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const scenarioId = c.req.param("id");
+  
+  // Delete existing for this scenario (full replace)
+  await db.delete(schema.pollIndicatorValue).where(eq(schema.pollIndicatorValue.pollScenarioId, scenarioId));
+  
+  if (body.length > 0) {
+    const toInsert = body.map(r => ({
+      id: nanoid(),
+      pollScenarioId: scenarioId,
+      pollScenarioCandidateId: r.candidateId ?? null,
+      indicatorTypeId: r.indicatorTypeId,
+      value: r.value,
+      notes: r.notes,
+    }));
+    await db.insert(schema.pollIndicatorValue).values(toInsert);
+  }
+  
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "BULK_UPDATE", entity: "poll_indicator_value", entityId: scenarioId });
+  return c.json({ saved: body.length });
+});
+
+app.post("/polls", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.pollResearch).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "poll_research", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.post("/polls/:id/results", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const rows = Array.isArray(body) ? body : [body];
+  const toInsert = rows.map((r: Record<string, unknown>) => ({ id: nanoid(), pollResearchId: c.req.param("id"), ...r }));
+  await db.insert(schema.pollResult).values(toInsert);
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "poll_result", entityId: c.req.param("id") });
+  return c.json({ inserted: toInsert.length }, 201);
+});
+
+app.put("/polls/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.pollResearch).set({ ...body, updatedAt: new Date() }).where(eq(schema.pollResearch.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "poll_research", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/polls/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  // cascade manual: indicadores → candidatos → cenários → resultados → pesquisa
+  const scenarios = await db.select({ id: schema.pollScenario.id }).from(schema.pollScenario).where(eq(schema.pollScenario.pollResearchId, c.req.param("id")));
+  for (const sc of scenarios) {
+    await db.delete(schema.pollIndicatorValue).where(eq(schema.pollIndicatorValue.pollScenarioId, sc.id));
+    await db.delete(schema.pollScenarioCandidate).where(eq(schema.pollScenarioCandidate.pollScenarioId, sc.id));
+  }
+  await db.delete(schema.pollScenario).where(eq(schema.pollScenario.pollResearchId, c.req.param("id")));
+  await db.delete(schema.pollResult).where(eq(schema.pollResult.pollResearchId, c.req.param("id")));
+  await db.delete(schema.pollResearch).where(eq(schema.pollResearch.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "poll_research", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// JURISDICTIONS & OFFICES (reference data)
+// =========================================================
+
+app.get("/jurisdictions", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const jurisdictions = await db.select().from(schema.jurisdiction).where(eq(schema.jurisdiction.active, true)).limit(500);
+  return c.json(jurisdictions);
+});
+
+app.post("/jurisdictions", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.jurisdiction).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "jurisdiction", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.get("/offices", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const offices = await db.select().from(schema.office).where(eq(schema.office.active, true));
+  return c.json(offices);
+});
+
+app.post("/offices", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.office).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "office", entityId: id });
+  return c.json({ id }, 201);
+});
+
+// =========================================================
+// ALERTS
+// =========================================================
+
+app.get("/alerts", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const alerts = await db
+    .select()
+    .from(schema.alert)
+    .where(eq(schema.alert.userId, u?.id))
+    .orderBy(desc(schema.alert.createdAt))
+    .limit(50);
+  return c.json(alerts);
+});
+
+app.post("/alerts", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const id = nanoid();
+  await db.insert(schema.alert).values({ id, ...body });
+  return c.json({ id }, 201);
+});
+
+app.put("/alerts/:id/read", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.update(schema.alert).set({ read: true }).where(eq(schema.alert.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+// =========================================================
+// AUDIT LOGS
+// =========================================================
+
+app.get("/audit-logs", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const logs = await db
+    .select()
+    .from(schema.auditLog)
+    .orderBy(desc(schema.auditLog.createdAt))
+    .limit(200);
+  return c.json(logs);
+});
+
+// =========================================================
+// USERS MANAGEMENT
+// =========================================================
+
+app.get("/users", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const users = await db
+    .select({
+      id: schema.user.id,
+      name: schema.user.name,
+      email: schema.user.email,
+      role: schema.user.role,
+      active: schema.user.active,
+      createdAt: schema.user.createdAt,
+      lastLoginAt: schema.user.lastLoginAt,
+    })
+    .from(schema.user)
+    .orderBy(schema.user.name);
+  return c.json(users);
+});
+
+app.put("/users/:id/role", authenticatedOnly, rolesRequired("SUPERADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const { role } = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.user).set({ role }).where(eq(schema.user.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE_ROLE", entity: "user", entityId: c.req.param("id"), details: `Role: ${role}`, severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+app.put("/users/:id/toggle-active", authenticatedOnly, rolesRequired("SUPERADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const { active } = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.user).set({ active }).where(eq(schema.user.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "TOGGLE_ACTIVE", entity: "user", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// LEGAL CASES
+// =========================================================
+
+app.get("/legal-cases", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const cases = await db.select().from(schema.legalCase).orderBy(desc(schema.legalCase.createdAt)).limit(100);
+  return c.json(cases);
+});
+
+app.post("/legal-cases", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.legalCase).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "legal_case", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/legal-cases/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.legalCase).set(body).where(eq(schema.legalCase.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "legal_case", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// CALENDAR
+// =========================================================
+
+app.get("/calendar", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const events = await db
+    .select()
+    .from(schema.electoralCalendar)
+    .orderBy(schema.electoralCalendar.eventDate)
+    .limit(100);
+  return c.json(events);
+});
+
+app.post("/calendar", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.electoralCalendar).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "calendar", entityId: id });
+  return c.json({ id }, 201);
+});
+
+// =========================================================
+// ANÁLISE DE CENÁRIOS — CRUD
+// =========================================================
+
+app.get("/scenario-analyses", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const q = c.req.query();
+  const analyses = await db
+    .select({
+      id: schema.scenarioAnalysis.id,
+      name: schema.scenarioAnalysis.name,
+      description: schema.scenarioAnalysis.description,
+      jurisdictionId: schema.scenarioAnalysis.jurisdictionId,
+      officeId: schema.scenarioAnalysis.officeId,
+      status: schema.scenarioAnalysis.status,
+      totalElectorate: schema.scenarioAnalysis.totalElectorate,
+      estimatedTurnout: schema.scenarioAnalysis.estimatedTurnout,
+      estimatedAbstention: schema.scenarioAnalysis.estimatedAbstention,
+      estimatedNullBlank: schema.scenarioAnalysis.estimatedNullBlank,
+      aiGeneratedAt: schema.scenarioAnalysis.aiGeneratedAt,
+      createdAt: schema.scenarioAnalysis.createdAt,
+      updatedAt: schema.scenarioAnalysis.updatedAt,
+      jurisdictionName: schema.jurisdiction.name,
+      jurisdictionUf: schema.jurisdiction.ufCode,
+      officeName: schema.office.name,
+      officeSphere: schema.office.sphere,
+    })
+    .from(schema.scenarioAnalysis)
+    .leftJoin(schema.jurisdiction, eq(schema.scenarioAnalysis.jurisdictionId, schema.jurisdiction.id))
+    .leftJoin(schema.office, eq(schema.scenarioAnalysis.officeId, schema.office.id))
+    .orderBy(desc(schema.scenarioAnalysis.updatedAt))
+    .limit(100);
+  return c.json(analyses);
+});
+
+app.get("/scenario-analyses/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const [analysis] = await db
+    .select()
+    .from(schema.scenarioAnalysis)
+    .where(eq(schema.scenarioAnalysis.id, c.req.param("id")));
+  if (!analysis) return c.json({ error: "Não encontrado" }, 404);
+
+  const candidates = await db
+    .select()
+    .from(schema.scenarioAnalysisCandidate)
+    .where(eq(schema.scenarioAnalysisCandidate.scenarioAnalysisId, c.req.param("id")))
+    .orderBy(schema.scenarioAnalysisCandidate.orderIndex);
+
+  const [jurisdiction] = await db.select().from(schema.jurisdiction).where(eq(schema.jurisdiction.id, analysis.jurisdictionId));
+  const [office] = await db.select().from(schema.office).where(eq(schema.office.id, analysis.officeId));
+
+  return c.json({ ...analysis, candidates, jurisdictionName: jurisdiction?.name, jurisdictionUf: jurisdiction?.ufCode, officeName: office?.name });
+});
+
+app.post("/scenario-analyses", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  await db.insert(schema.scenarioAnalysis).values({ id, ...body, createdByUserId: u?.id });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "scenario_analysis", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/scenario-analyses/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  await db.update(schema.scenarioAnalysis)
+    .set({ ...body, updatedAt: new Date() })
+    .where(eq(schema.scenarioAnalysis.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "scenario_analysis", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/scenario-analyses/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.scenarioAnalysisCandidate).where(eq(schema.scenarioAnalysisCandidate.scenarioAnalysisId, c.req.param("id")));
+  await db.delete(schema.scenarioAnalysis).where(eq(schema.scenarioAnalysis.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "scenario_analysis", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// ── Candidatos do cenário ─────────────────────────────────────────────────────
+
+app.get("/scenario-analyses/:id/candidates", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const candidates = await db
+    .select()
+    .from(schema.scenarioAnalysisCandidate)
+    .where(eq(schema.scenarioAnalysisCandidate.scenarioAnalysisId, c.req.param("id")))
+    .orderBy(schema.scenarioAnalysisCandidate.orderIndex);
+  return c.json(candidates);
+});
+
+app.post("/scenario-analyses/:id/candidates", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const cid = nanoid();
+  await db.insert(schema.scenarioAnalysisCandidate).values({ id: cid, scenarioAnalysisId: c.req.param("id"), ...body });
+  return c.json({ id: cid }, 201);
+});
+
+app.put("/scenario-analyses/:id/candidates/:cid", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  await db.update(schema.scenarioAnalysisCandidate).set(body).where(eq(schema.scenarioAnalysisCandidate.id, c.req.param("cid")));
+  return c.json({ success: true });
+});
+
+app.delete("/scenario-analyses/:id/candidates/:cid", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.scenarioAnalysisCandidate).where(eq(schema.scenarioAnalysisCandidate.id, c.req.param("cid")));
+  return c.json({ success: true });
+});
+
+// ── Cálculo automático de projeções ──────────────────────────────────────────
+// POST /scenario-analyses/:id/calculate
+// Roda a projeção de votos com base nos parâmetros e salva nos candidatos
+app.post("/scenario-analyses/:id/calculate", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+
+  const [analysis] = await db.select().from(schema.scenarioAnalysis).where(eq(schema.scenarioAnalysis.id, id));
+  if (!analysis) return c.json({ error: "Não encontrado" }, 404);
+
+  const candidates = await db
+    .select().from(schema.scenarioAnalysisCandidate)
+    .where(eq(schema.scenarioAnalysisCandidate.scenarioAnalysisId, id));
+
+  const electorate = analysis.totalElectorate ?? 0;
+  const turnoutPct = (analysis.estimatedTurnout ?? 75) / 100;
+  const nullBlankPct = (analysis.estimatedNullBlank ?? 8) / 100;
+  const totalVoters = Math.round(electorate * turnoutPct);
+  const validVotes = Math.round(totalVoters * (1 - nullBlankPct));
+
+  // Distribuir votos válidos proporcionalmente à intenção de voto
+  const totalIntention = candidates.reduce((s, c) => s + (c.baseVotingIntention ?? 0), 0);
+
+  for (const cand of candidates) {
+    const intention = cand.baseVotingIntention ?? 0;
+    const sharePct = totalIntention > 0 ? intention / totalIntention : 0;
+    const projectedVotes = Math.round(validVotes * sharePct);
+    const projectedPct = validVotes > 0 ? (projectedVotes / validVotes) * 100 : 0;
+
+    // Viability score: considera intenção (40%), aprovação (30%), rejeição (20% negativa), tendência
+    const rejection = cand.baseRejection ?? 0;
+    const approval = cand.baseApproval ?? 0;
+    const viability = Math.max(0, Math.min(100,
+      (intention * 0.4) + (approval * 0.3) - (rejection * 0.2) + 10
+    ));
+
+    await db.update(schema.scenarioAnalysisCandidate)
+      .set({ projectedVotes, projectedPct: Math.round(projectedPct * 10) / 10, viabilityScore: Math.round(viability * 10) / 10 })
+      .where(eq(schema.scenarioAnalysisCandidate.id, cand.id));
+  }
+
+  // Atualizar estimativas gerais
+  await db.update(schema.scenarioAnalysis)
+    .set({ updatedAt: new Date() })
+    .where(eq(schema.scenarioAnalysis.id, id));
+
+  return c.json({
+    totalElectorate: electorate,
+    estimatedVoters: totalVoters,
+    estimatedValidVotes: validVotes,
+    estimatedNullBlankVotes: totalVoters - validVotes,
+    estimatedAbstentions: electorate - totalVoters,
+  });
+});
+
+// ── Análise de IA para cenário — Streaming ────────────────────────────────────
+app.post("/scenario-analyses/:id/ai-analysis", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+
+  const [analysis] = await db.select().from(schema.scenarioAnalysis).where(eq(schema.scenarioAnalysis.id, id));
+  if (!analysis) return c.json({ error: "Não encontrado" }, 404);
+
+  const candidates = await db.select().from(schema.scenarioAnalysisCandidate)
+    .where(eq(schema.scenarioAnalysisCandidate.scenarioAnalysisId, id))
+    .orderBy(schema.scenarioAnalysisCandidate.orderIndex);
+
+  const [jurisdiction] = await db.select().from(schema.jurisdiction).where(eq(schema.jurisdiction.id, analysis.jurisdictionId));
+  const [office] = await db.select().from(schema.office).where(eq(schema.office.id, analysis.officeId));
+
+  const electorate = analysis.totalElectorate ?? 0;
+  const turnout = analysis.estimatedTurnout ?? 75;
+  const nullBlank = analysis.estimatedNullBlank ?? 8;
+  const abstention = analysis.estimatedAbstention ?? 25;
+  const validVotesPct = analysis.estimatedValidVotes ?? (100 - nullBlank);
+
+  const votersExpected = Math.round(electorate * (turnout / 100));
+  const validVotesExpected = Math.round(votersExpected * ((100 - nullBlank) / 100));
+
+  const candBlock = candidates.map((c, i) => {
+    const proj = c.projectedVotes ? `${c.projectedVotes.toLocaleString("pt-BR")} votos (${c.projectedPct?.toFixed(1)}%)` : "não calculado";
+    const viab = c.viabilityScore ? `${c.viabilityScore}/100` : "—";
+    const spectrum = [
+      c.voterPctFarLeft && `ext.esq=${c.voterPctFarLeft}%`,
+      c.voterPctLeft && `esq=${c.voterPctLeft}%`,
+      c.voterPctCenterLeft && `c.esq=${c.voterPctCenterLeft}%`,
+      c.voterPctCenter && `centro=${c.voterPctCenter}%`,
+      c.voterPctCenterRight && `c.dir=${c.voterPctCenterRight}%`,
+      c.voterPctRight && `dir=${c.voterPctRight}%`,
+      c.voterPctFarRight && `ext.dir=${c.voterPctFarRight}%`,
+    ].filter(Boolean).join(", ") || "não informado";
+
+    return `${i + 1}. **${c.candidateName}** (${c.partyAcronym ?? "—"})
+   - Intenção de voto: ${c.baseVotingIntention ?? "—"}% | Aprovação: ${c.baseApproval ?? "—"}% | Rejeição: ${c.baseRejection ?? "—"}%
+   - Projeção: ${proj} | Viabilidade: ${viab}
+   - Eleitor: ${c.voterPctMale ?? "—"}% M / ${c.voterPctFemale ?? "—"}% F | Jovens (≤29): ${c.voterPctYouth ?? "—"}%
+   - Espectro do eleitorado: ${spectrum}`;
+  }).join("\n\n");
+
+  const spectrumBlock = [
+    analysis.pctFarLeft && `Extrema Esquerda: ${analysis.pctFarLeft}%`,
+    analysis.pctLeft && `Esquerda: ${analysis.pctLeft}%`,
+    analysis.pctCenterLeft && `Centro-Esquerda: ${analysis.pctCenterLeft}%`,
+    analysis.pctCenter && `Centro: ${analysis.pctCenter}%`,
+    analysis.pctCenterRight && `Centro-Direita: ${analysis.pctCenterRight}%`,
+    analysis.pctRight && `Direita: ${analysis.pctRight}%`,
+    analysis.pctFarRight && `Extrema Direita: ${analysis.pctFarRight}%`,
+  ].filter(Boolean).join(" | ") || "não informado";
+
+  const prompt = `Você é um cientista político e estrategista eleitoral especialista em eleições brasileiras. Você receberá os dados de um cenário eleitoral específico e deverá elaborar um estudo técnico detalhado sobre a viabilidade de cada candidato.
+
+## DADOS DO CENÁRIO
+
+**Eleição:** ${office?.name ?? "—"} — ${jurisdiction?.name ?? "—"} ${jurisdiction?.ufCode ? `(${jurisdiction.ufCode})` : ""}
+**Cenário:** ${analysis.name}
+${analysis.description ? `**Descrição:** ${analysis.description}` : ""}
+
+## DADOS DO ELEITORADO
+
+- Eleitorado total: ${electorate.toLocaleString("pt-BR")} eleitores
+- Comparecimento estimado: ${turnout}% (~${votersExpected.toLocaleString("pt-BR")} eleitores)
+- Abstenção estimada: ${abstention}%
+- Votos nulos/brancos estimados: ${nullBlank}%
+- Votos válidos estimados: ~${validVotesExpected.toLocaleString("pt-BR")} votos
+- Perfil: ${analysis.pctMale ?? "—"}% masculino / ${analysis.pctFemale ?? "—"}% feminino
+- Jovens (até 29 anos): ${analysis.pctYouth ?? "—"}%
+- Voto ideológico: ${analysis.pctIdeologicalVote ?? "—"}% | Voto no candidato: ${analysis.pctCandidateVote ?? "—"}% | Voto na legenda: ${analysis.pctPartyVote ?? "—"}%
+- Espectro político do eleitorado: ${spectrumBlock}
+
+## CANDIDATOS
+
+${candBlock}
+
+---
+
+## INSTRUÇÕES DE ANÁLISE
+
+Elabore um estudo técnico completo de viabilidade eleitoral com os seguintes tópicos:
+
+### 1. CONTEXTO DO PLEITO
+Breve contextualização do eleitorado, das características da região e do impacto do espectro político na disputa.
+
+### 2. ANÁLISE DE VIABILIDADE POR CANDIDATO
+Para **cada candidato**, analise separadamente:
+- **Piso e teto eleitoral**: qual é o mínimo garantido e o máximo alcançável com base em aprovação e rejeição
+- **Compatibilidade ideológica**: alinhamento entre o perfil do candidato e o espectro do eleitorado local
+- **Perfil demográfico dos eleitores**: como a distribuição de gênero e faixa etária impacta a campanha
+- **Risco de rejeição**: quão vulnerável é o candidato à estratégia adversária de rejeição
+- **Estratégia recomendada**: o que o candidato precisa fazer para aumentar sua viabilidade
+
+### 3. DINÂMICA DA DISPUTA
+- Análise do confronto entre os candidatos
+- Quem são os candidatos que disputam o mesmo perfil de eleitor
+- Possibilidade de segundo turno e como se configuraria
+
+### 4. VARIÁVEIS CRÍTICAS
+- Impacto dos indecisos
+- Impacto do voto jovem
+- Peso do voto ideológico vs. voto no candidato
+- Cenários de risco (o que poderia mudar o resultado)
+
+### 5. CONCLUSÃO E RANKING DE VIABILIDADE
+Classifique os candidatos em ordem de viabilidade e atribua uma avaliação qualitativa:
+🟢 ALTA | 🟡 MODERADA | 🔴 BAIXA | ⚫ INVIÁVEL
+
+Seja técnico, direto e fundamentado nos dados. Escreva em português do Brasil no estilo de um relatório de inteligência eleitoral.`;
+
+  const openai = createOpenAI({
+    baseURL: c.env.AI_GATEWAY_BASE_URL,
+    apiKey: c.env.AI_GATEWAY_API_KEY,
+  });
+
+  const result = streamText({
+    model: openai.chat("anthropic/claude-haiku-4.5"),
+    messages: [{ role: "user", content: prompt }],
+    maxTokens: 2500,
+  });
+
+  return result.toTextStreamResponse();
+});
+
+// ── Salvar análise IA no banco ────────────────────────────────────────────────
+app.post("/scenario-analyses/:id/save-ai", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const { aiAnalysis } = await c.req.json();
+  await db.update(schema.scenarioAnalysis)
+    .set({ aiAnalysis, aiGeneratedAt: new Date(), updatedAt: new Date() })
+    .where(eq(schema.scenarioAnalysis.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+// =========================================================
+// FAKE NEWS — CRUD + ANÁLISE IA
+// =========================================================
+
+// ── Helpers ──────────────────────────────────────────────
+function calcVirality(views: number, shares: number, engagement: number, reach: number): number {
+  if (!views && !shares && !engagement) return 0;
+  const shareRate = views > 0 ? shares / views : 0;
+  const engRate = views > 0 ? engagement / views : 0;
+  const reachMult = reach > 100000 ? 1.5 : reach > 10000 ? 1.2 : 1;
+  return Math.min(100, Math.round((shareRate * 60 + engRate * 40) * 100 * reachMult) / 10);
+}
+
+// ── LIST com filtros ──────────────────────────────────────
+app.get("/fake-news", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const q = c.req.query();
+  let query = db
+    .select({
+      id: schema.fakeNews.id,
+      title: schema.fakeNews.title,
+      summary: schema.fakeNews.summary,
+      platform: schema.fakeNews.platform,
+      sourceName: schema.fakeNews.sourceName,
+      sourceAuthor: schema.fakeNews.sourceAuthor,
+      category: schema.fakeNews.category,
+      severity: schema.fakeNews.severity,
+      status: schema.fakeNews.status,
+      reach: schema.fakeNews.reach,
+      engagement: schema.fakeNews.engagement,
+      views: schema.fakeNews.views,
+      shares: schema.fakeNews.shares,
+      likes: schema.fakeNews.likes,
+      comments: schema.fakeNews.comments,
+      viralityIndex: schema.fakeNews.viralityIndex,
+      aiRiskScore: schema.fakeNews.aiRiskScore,
+      detectedAt: schema.fakeNews.detectedAt,
+      publishedAt: schema.fakeNews.publishedAt,
+      aiGeneratedAt: schema.fakeNews.aiGeneratedAt,
+      jurisdictionName: schema.jurisdiction.name,
+    })
+    .from(schema.fakeNews)
+    .leftJoin(schema.jurisdiction, eq(schema.fakeNews.jurisdictionId, schema.jurisdiction.id))
+    .$dynamic();
+
+  const conditions = [];
+  if (q.platform) conditions.push(eq(schema.fakeNews.platform, q.platform as typeof schema.fakeNews.platform._.data));
+  if (q.status) conditions.push(eq(schema.fakeNews.status, q.status as typeof schema.fakeNews.status._.data));
+  if (q.severity) conditions.push(eq(schema.fakeNews.severity, q.severity as typeof schema.fakeNews.severity._.data));
+  if (q.category) conditions.push(eq(schema.fakeNews.category, q.category as typeof schema.fakeNews.category._.data));
+  if (conditions.length) query = query.where(and(...conditions));
+
+  const items = await query.orderBy(desc(schema.fakeNews.detectedAt)).limit(200);
+  return c.json(items);
+});
+
+// ── Stats para dashboard de fake news ────────────────────
+app.get("/fake-news/stats", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const [total, critica, monitorando, removido] = await Promise.all([
+    db.select({ count: count() }).from(schema.fakeNews),
+    db.select({ count: count() }).from(schema.fakeNews).where(eq(schema.fakeNews.severity, "CRITICA")),
+    db.select({ count: count() }).from(schema.fakeNews).where(eq(schema.fakeNews.status, "MONITORANDO")),
+    db.select({ count: count() }).from(schema.fakeNews).where(eq(schema.fakeNews.status, "REMOVIDO")),
+  ]);
+  const topViral = await db.select({
+    id: schema.fakeNews.id, title: schema.fakeNews.title,
+    viralityIndex: schema.fakeNews.viralityIndex, platform: schema.fakeNews.platform,
+    severity: schema.fakeNews.severity,
+  }).from(schema.fakeNews).orderBy(desc(schema.fakeNews.viralityIndex)).limit(5);
+
+  const byPlatform = await db.select({
+    platform: schema.fakeNews.platform,
+    count: count(),
+  }).from(schema.fakeNews).groupBy(schema.fakeNews.platform).orderBy(desc(count()));
+
+  const bySeverity = await db.select({
+    severity: schema.fakeNews.severity,
+    count: count(),
+  }).from(schema.fakeNews).groupBy(schema.fakeNews.severity);
+
+  return c.json({
+    total: total[0].count,
+    critica: critica[0].count,
+    monitorando: monitorando[0].count,
+    removido: removido[0].count,
+    topViral,
+    byPlatform,
+    bySeverity,
+  });
+});
+
+// ── GET single (com mídia, entidades, candidatos) ────────
+app.get("/fake-news/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const [item] = await db.select().from(schema.fakeNews).where(eq(schema.fakeNews.id, c.req.param("id")));
+  if (!item) return c.json({ error: "Não encontrado" }, 404);
+  const [media, entities, candidates, history] = await Promise.all([
+    db.select().from(schema.fakeNewsMedia).where(eq(schema.fakeNewsMedia.fakeNewsId, c.req.param("id"))).orderBy(schema.fakeNewsMedia.orderIndex),
+    db.select().from(schema.fakeNewsEntity).where(eq(schema.fakeNewsEntity.fakeNewsId, c.req.param("id"))),
+    db.select().from(schema.fakeNewsCandidate).where(eq(schema.fakeNewsCandidate.fakeNewsId, c.req.param("id"))),
+    db.select().from(schema.fakeNewsStatusHistory).where(eq(schema.fakeNewsStatusHistory.fakeNewsId, c.req.param("id"))).orderBy(desc(schema.fakeNewsStatusHistory.createdAt)),
+  ]);
+  return c.json({ ...item, media, entities, candidates, history });
+});
+
+// ── CREATE ────────────────────────────────────────────────
+app.post("/fake-news", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const id = nanoid();
+  const views = body.views ?? 0;
+  const shares = body.shares ?? 0;
+  const engagement = body.engagement ?? 0;
+  const reach = body.reach ?? 0;
+  const viralityIndex = calcVirality(views, shares, engagement, reach);
+  await db.insert(schema.fakeNews).values({
+    id, ...body, viralityIndex, reportedByUserId: u?.id,
+    detectedAt: new Date(), updatedAt: new Date(),
+  });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "fake_news", entityId: id, severity: body.severity === "CRITICA" ? "CRITICAL" : "WARNING" });
+  return c.json({ id }, 201);
+});
+
+// ── UPDATE ────────────────────────────────────────────────
+app.put("/fake-news/:id", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const [current] = await db.select({ status: schema.fakeNews.status }).from(schema.fakeNews).where(eq(schema.fakeNews.id, c.req.param("id")));
+  const views = body.views ?? 0, shares = body.shares ?? 0, engagement = body.engagement ?? 0, reach = body.reach ?? 0;
+  const viralityIndex = calcVirality(views, shares, engagement, reach);
+  await db.update(schema.fakeNews).set({ ...body, viralityIndex, updatedAt: new Date() }).where(eq(schema.fakeNews.id, c.req.param("id")));
+  if (body.status && body.status !== current?.status) {
+    await db.insert(schema.fakeNewsStatusHistory).values({ id: nanoid(), fakeNewsId: c.req.param("id"), fromStatus: current?.status, toStatus: body.status, changedByUserId: u?.id, notes: body.statusNote });
+  }
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "fake_news", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+// ── UPDATE METRICS ONLY (para atualização rápida) ────────
+app.patch("/fake-news/:id/metrics", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const views = body.views ?? 0, shares = body.shares ?? 0, engagement = body.engagement ?? 0, reach = body.reach ?? 0;
+  const viralityIndex = calcVirality(views, shares, engagement, reach);
+  await db.update(schema.fakeNews).set({ ...body, viralityIndex, lastUpdatedMetricsAt: new Date(), updatedAt: new Date() }).where(eq(schema.fakeNews.id, c.req.param("id")));
+  return c.json({ viralityIndex });
+});
+
+// ── DELETE ────────────────────────────────────────────────
+app.delete("/fake-news/:id", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const id = c.req.param("id");
+  await db.delete(schema.fakeNewsStatusHistory).where(eq(schema.fakeNewsStatusHistory.fakeNewsId, id));
+  await db.delete(schema.fakeNewsCandidate).where(eq(schema.fakeNewsCandidate.fakeNewsId, id));
+  await db.delete(schema.fakeNewsEntity).where(eq(schema.fakeNewsEntity.fakeNewsId, id));
+  await db.delete(schema.fakeNewsMedia).where(eq(schema.fakeNewsMedia.fakeNewsId, id));
+  await db.delete(schema.fakeNews).where(eq(schema.fakeNews.id, id));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "fake_news", entityId: id, severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// ── MEDIA CRUD ────────────────────────────────────────────
+app.get("/fake-news/:id/media", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  return c.json(await db.select().from(schema.fakeNewsMedia).where(eq(schema.fakeNewsMedia.fakeNewsId, c.req.param("id"))).orderBy(schema.fakeNewsMedia.orderIndex));
+});
+app.post("/fake-news/:id/media", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const mid = nanoid();
+  await db.insert(schema.fakeNewsMedia).values({ id: mid, fakeNewsId: c.req.param("id"), ...body });
+  return c.json({ id: mid }, 201);
+});
+app.put("/fake-news/:id/media/:mid", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.update(schema.fakeNewsMedia).set(await c.req.json()).where(eq(schema.fakeNewsMedia.id, c.req.param("mid")));
+  return c.json({ success: true });
+});
+app.delete("/fake-news/:id/media/:mid", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.fakeNewsMedia).where(eq(schema.fakeNewsMedia.id, c.req.param("mid")));
+  return c.json({ success: true });
+});
+
+// ── ENTITIES CRUD ─────────────────────────────────────────
+app.get("/fake-news/:id/entities", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  return c.json(await db.select().from(schema.fakeNewsEntity).where(eq(schema.fakeNewsEntity.fakeNewsId, c.req.param("id"))));
+});
+app.post("/fake-news/:id/entities", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const eid = nanoid();
+  await db.insert(schema.fakeNewsEntity).values({ id: eid, fakeNewsId: c.req.param("id"), ...body });
+  return c.json({ id: eid }, 201);
+});
+app.put("/fake-news/:id/entities/:eid", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.update(schema.fakeNewsEntity).set(await c.req.json()).where(eq(schema.fakeNewsEntity.id, c.req.param("eid")));
+  return c.json({ success: true });
+});
+app.delete("/fake-news/:id/entities/:eid", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.fakeNewsEntity).where(eq(schema.fakeNewsEntity.id, c.req.param("eid")));
+  return c.json({ success: true });
+});
+
+// ── CANDIDATES CRUD ───────────────────────────────────────
+app.get("/fake-news/:id/candidates", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  return c.json(await db.select().from(schema.fakeNewsCandidate).where(eq(schema.fakeNewsCandidate.fakeNewsId, c.req.param("id"))));
+});
+app.post("/fake-news/:id/candidates", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const cid = nanoid();
+  await db.insert(schema.fakeNewsCandidate).values({ id: cid, fakeNewsId: c.req.param("id"), ...body });
+  return c.json({ id: cid }, 201);
+});
+app.delete("/fake-news/:id/candidates/:cid", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.fakeNewsCandidate).where(eq(schema.fakeNewsCandidate.id, c.req.param("cid")));
+  return c.json({ success: true });
+});
+
+// ── AI ANALYSIS — streaming ───────────────────────────────
+app.post("/fake-news/:id/ai-analysis", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  const [item] = await db.select().from(schema.fakeNews).where(eq(schema.fakeNews.id, id));
+  if (!item) return c.json({ error: "Não encontrado" }, 404);
+  const [entities, candidates, media] = await Promise.all([
+    db.select().from(schema.fakeNewsEntity).where(eq(schema.fakeNewsEntity.fakeNewsId, id)),
+    db.select().from(schema.fakeNewsCandidate).where(eq(schema.fakeNewsCandidate.fakeNewsId, id)),
+    db.select().from(schema.fakeNewsMedia).where(eq(schema.fakeNewsMedia.fakeNewsId, id)),
+  ]);
+
+  const entitiesBlock = entities.map(e =>
+    `- ${e.entityType}: **${e.entityName}** (papel: ${e.role}, sentimento: ${e.sentiment})${e.excerptText ? ` — trecho: "${e.excerptText}"` : ""}`
+  ).join("\n") || "Nenhuma entidade registrada";
+
+  const candidatesBlock = candidates.map(c =>
+    `- **${c.candidateName}** (${c.partyAcronym ?? "—"}) — papel: ${c.role}${c.evidenceUrl ? ` — evidência: ${c.evidenceUrl}` : ""}`
+  ).join("\n") || "Nenhum candidato vinculado";
+
+  const prompt = `Você é um especialista em combate à desinformação eleitoral no Brasil, com experiência em fact-checking, monitoramento de redes sociais e legislação eleitoral.
+
+## ALERTA DE DESINFORMAÇÃO — ID: ${id}
+
+### Dados do Conteúdo
+- **Plataforma:** ${item.platform}
+- **Fonte/Autor:** ${item.sourceName ?? "—"} / ${item.sourceAuthor ?? "—"}
+- **URL Original:** ${item.sourceUrl ?? "não disponível"}
+- **Publicado em:** ${item.publishedAt ? new Date(item.publishedAt).toLocaleString("pt-BR") : "data desconhecida"}
+- **Detectado em:** ${new Date(item.detectedAt).toLocaleString("pt-BR")}
+
+### Classificação Atual
+- **Categoria:** ${item.category}
+- **Severidade:** ${item.severity}
+- **Status:** ${item.status}
+- **Score de Risco IA:** ${item.aiRiskScore ?? "não calculado"}/100
+- **Índice de Viralização:** ${item.viralityIndex?.toFixed(1) ?? "0"}/100
+
+### Métricas de Alcance
+- Alcance: ${(item.reach ?? 0).toLocaleString("pt-BR")} pessoas
+- Visualizações: ${(item.views ?? 0).toLocaleString("pt-BR")}
+- Compartilhamentos: ${(item.shares ?? 0).toLocaleString("pt-BR")}
+- Engajamento total: ${(item.engagement ?? 0).toLocaleString("pt-BR")}
+- Curtidas: ${(item.likes ?? 0).toLocaleString("pt-BR")}
+- Comentários: ${(item.comments ?? 0).toLocaleString("pt-BR")}
+
+### Título
+${item.title}
+
+### Conteúdo
+${item.content}
+
+### Entidades Citadas
+${entitiesBlock}
+
+### Candidatos Vinculados
+${candidatesBlock}
+
+### Mídia Anexada
+${media.length > 0 ? media.map(m => `- ${m.mediaType}: ${m.url}${m.caption ? ` (${m.caption})` : ""}`).join("\n") : "Nenhuma mídia registrada"}
+
+${item.factCheckSummary ? `### Fact-Check já realizado\n${item.factCheckSummary}` : ""}
+
+---
+
+## INSTRUÇÕES
+
+Elabore uma análise técnica completa de desinformação eleitoral com os seguintes tópicos:
+
+### 1. AVALIAÇÃO DO CONTEÚDO
+- Natureza da desinformação: o que está sendo afirmado e por que é falso/enganoso
+- Técnicas utilizadas (deep fake, manipulação de contexto, impersonação, edição, etc.)
+- Grau de sofisticação da desinformação
+
+### 2. ANÁLISE DE IMPACTO ELEITORAL
+- Quais candidatos, partidos ou processos eleitorais são impactados
+- Qual o potencial de influência no voto com base no alcance e viralização
+- Risco para a integridade do processo eleitoral
+
+### 3. ANÁLISE DE PROPAGAÇÃO
+- Avalie o índice de viralização (${item.viralityIndex?.toFixed(1) ?? "0"}/100)
+- Risco de expansão para outras plataformas
+- Perfil do público-alvo provável
+
+### 4. RESPONSABILIZAÇÃO
+- Análise dos candidatos vinculados e seus papéis
+- Possível enquadramento legal (Art. 323 do Código Eleitoral, Lei 14.197/2021, LGPD)
+- Recomendação: representação ao TSE/TRE, notificação judicial ou monitoramento?
+
+### 5. RECOMENDAÇÕES OPERACIONAIS
+- Ações imediatas de contenção
+- Ações de fact-checking / desmentido
+- Alertas para outras plataformas e equipes
+
+### 6. SCORE DE RISCO E CLASSIFICAÇÃO FINAL
+Atribua um score de risco de 0 a 100 e classifique:
+🔴 CRÍTICO (80-100) | 🟠 ALTO (60-79) | 🟡 MÉDIO (40-59) | 🟢 BAIXO (0-39)
+
+Seja técnico, preciso e orientado para ação. Escreva em português do Brasil.`;
+
+  const openai = createOpenAI({
+    baseURL: c.env.AI_GATEWAY_BASE_URL,
+    apiKey: c.env.AI_GATEWAY_API_KEY,
+  });
+
+  const result = streamText({
+    model: openai.chat("anthropic/claude-haiku-4.5"),
+    messages: [{ role: "user", content: prompt }],
+    maxTokens: 2000,
+  });
+  return result.toTextStreamResponse();
+});
+
+// ── Salvar análise IA ─────────────────────────────────────
+app.post("/fake-news/:id/save-ai", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const { aiAnalysis, aiRiskScore } = await c.req.json();
+  await db.update(schema.fakeNews).set({ aiAnalysis, aiRiskScore, aiGeneratedAt: new Date(), updatedAt: new Date() }).where(eq(schema.fakeNews.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+// =========================================================
+// SEED DATA
+// =========================================================
+app.post("/seed", async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+
+  // Seed jurisdiction types
+  const jtypes = [
+    { id: "jt1", code: "PAIS", name: "País" },
+    { id: "jt2", code: "ESTADO", name: "Estado" },
+    { id: "jt3", code: "MUNICIPIO", name: "Município" },
+  ];
+  for (const jt of jtypes) {
+    await db.insert(schema.jurisdictionType).values(jt).onConflictDoNothing();
+  }
+
+  // Seed jurisdictions
+  const jurisdictions = [
+    { id: "j0", parentId: null, jurisdictionTypeId: "jt1", name: "Brasil", shortName: "BR", ufCode: null, ibgeCode: null, tseCode: null, active: true },
+    { id: "j1", parentId: "j0", jurisdictionTypeId: "jt2", name: "São Paulo", shortName: "SP", ufCode: "SP", ibgeCode: "35", tseCode: null, active: true },
+    { id: "j2", parentId: "j0", jurisdictionTypeId: "jt2", name: "Rio de Janeiro", shortName: "RJ", ufCode: "RJ", ibgeCode: "33", tseCode: null, active: true },
+    { id: "j3", parentId: "j0", jurisdictionTypeId: "jt2", name: "Minas Gerais", shortName: "MG", ufCode: "MG", ibgeCode: "31", tseCode: null, active: true },
+    { id: "j4", parentId: "j0", jurisdictionTypeId: "jt2", name: "Bahia", shortName: "BA", ufCode: "BA", ibgeCode: "29", tseCode: null, active: true },
+    { id: "j5", parentId: "j0", jurisdictionTypeId: "jt2", name: "Rio Grande do Sul", shortName: "RS", ufCode: "RS", ibgeCode: "43", tseCode: null, active: true },
+  ];
+  for (const j of jurisdictions) {
+    await db.insert(schema.jurisdiction).values(j).onConflictDoNothing();
+  }
+
+  // Seed offices
+  const offices = [
+    { id: "o1", code: "PRESIDENTE", name: "Presidente da República", branch: "EXECUTIVO" as const, sphere: "FEDERAL" as const, electoralSystem: "MAJORITARIO" as const, requiresTicket: true, ticketModel: "EXECUTIVE_VICE" as const, minAge: 35, allowsSecondRound: true, active: true },
+    { id: "o2", code: "GOVERNADOR", name: "Governador", branch: "EXECUTIVO" as const, sphere: "ESTADUAL" as const, electoralSystem: "MAJORITARIO" as const, requiresTicket: true, ticketModel: "EXECUTIVE_VICE" as const, minAge: 30, allowsSecondRound: true, active: true },
+    { id: "o3", code: "SENADOR", name: "Senador", branch: "LEGISLATIVO" as const, sphere: "FEDERAL" as const, electoralSystem: "MAJORITARIO" as const, requiresTicket: true, ticketModel: "SENATE_2_SUPLENTES" as const, minAge: 35, allowsSecondRound: false, active: true },
+    { id: "o4", code: "DEP_FEDERAL", name: "Deputado Federal", branch: "LEGISLATIVO" as const, sphere: "FEDERAL" as const, electoralSystem: "PROPORCIONAL" as const, requiresTicket: false, ticketModel: "NONE" as const, minAge: 21, allowsSecondRound: false, active: true },
+    { id: "o5", code: "DEP_ESTADUAL", name: "Deputado Estadual", branch: "LEGISLATIVO" as const, sphere: "ESTADUAL" as const, electoralSystem: "PROPORCIONAL" as const, requiresTicket: false, ticketModel: "NONE" as const, minAge: 21, allowsSecondRound: false, active: true },
+  ];
+  for (const o of offices) {
+    await db.insert(schema.office).values(o).onConflictDoNothing();
+  }
+
+  // Seed election cycle
+  await db.insert(schema.electionCycle).values({
+    id: "ec2026",
+    electionYear: 2026,
+    electionKind: "GERAL",
+    firstRoundDate: "2026-10-04",
+    secondRoundDate: "2026-10-25",
+    description: "Eleições Gerais 2026 - Presidente, Governadores, Senadores, Deputados",
+    status: "EM_ANDAMENTO",
+  }).onConflictDoNothing();
+
+  // Seed elections
+  const elections = [
+    { id: "el1", electionCycleId: "ec2026", jurisdictionId: "j0", officeId: "o1", roundNumber: 1, seatsTotal: 1, status: "CAMPANHA" as const },
+    { id: "el2", electionCycleId: "ec2026", jurisdictionId: "j1", officeId: "o2", roundNumber: 1, seatsTotal: 1, status: "CAMPANHA" as const },
+    { id: "el3", electionCycleId: "ec2026", jurisdictionId: "j2", officeId: "o2", roundNumber: 1, seatsTotal: 1, status: "CAMPANHA" as const },
+    { id: "el4", electionCycleId: "ec2026", jurisdictionId: "j1", officeId: "o4", roundNumber: 1, seatsTotal: 70, status: "CAMPANHA" as const },
+  ];
+  for (const el of elections) {
+    await db.insert(schema.election).values(el).onConflictDoNothing();
+  }
+
+  // Seed parties
+  const parties = [
+    { id: "p1", name: "Partido Liberal", acronym: "PL", electoralNumber: "22", status: "ATIVO" as const, colorHex: "#1a56db" },
+    { id: "p2", name: "Partido dos Trabalhadores", acronym: "PT", status: "ATIVO" as const, electoralNumber: "13", colorHex: "#dc2626" },
+    { id: "p3", name: "União Brasil", acronym: "UNIÃO", electoralNumber: "44", status: "ATIVO" as const, colorHex: "#d97706" },
+    { id: "p4", name: "MDB", acronym: "MDB", electoralNumber: "15", status: "ATIVO" as const, colorHex: "#7c3aed" },
+    { id: "p5", name: "PSD", acronym: "PSD", electoralNumber: "55", status: "ATIVO" as const, colorHex: "#059669" },
+    { id: "p6", name: "Podemos", acronym: "PODE", electoralNumber: "20", status: "ATIVO" as const, colorHex: "#0891b2" },
+    { id: "p7", name: "Progressistas", acronym: "PP", electoralNumber: "11", status: "ATIVO" as const, colorHex: "#ea580c" },
+    { id: "p8", name: "Republicanos", acronym: "REP", electoralNumber: "10", status: "ATIVO" as const, colorHex: "#be185d" },
+  ];
+  for (const p of parties) {
+    await db.insert(schema.party).values(p).onConflictDoNothing();
+  }
+
+  // Seed persons
+  const persons = [
+    { id: "pe1", fullName: "Jair Messias Bolsonaro", sex: "M" as const },
+    { id: "pe2", fullName: "Luiz Inácio Lula da Silva", sex: "M" as const },
+    { id: "pe3", fullName: "Ciro Gomes", sex: "M" as const },
+    { id: "pe4", fullName: "Marina Silva", sex: "F" as const },
+    { id: "pe5", fullName: "Geraldo Alckmin", sex: "M" as const },
+    { id: "pe6", fullName: "Tarcísio de Freitas", sex: "M" as const },
+    { id: "pe7", fullName: "Eduardo Paes", sex: "M" as const },
+    { id: "pe8", fullName: "Ratinho Junior", sex: "M" as const },
+  ];
+  for (const p of persons) {
+    await db.insert(schema.person).values(p).onConflictDoNothing();
+  }
+
+  // Seed candidacies
+  const candidacies = [
+    { id: "c1", personId: "pe2", electionId: "el1", partyId: "p2", candidacyMode: "MAJORITARIA" as const, candidacyRole: "TITULAR" as const, ballotName: "LULA", ballotNumber: "13", status: "DEFERIDA" as const, totalNominalVotes: 52000000 },
+    { id: "c2", personId: "pe1", electionId: "el1", partyId: "p1", candidacyMode: "MAJORITARIA" as const, candidacyRole: "TITULAR" as const, ballotName: "BOLSONARO", ballotNumber: "22", status: "DEFERIDA" as const, totalNominalVotes: 49000000 },
+    { id: "c3", personId: "pe6", electionId: "el2", partyId: "p1", candidacyMode: "MAJORITARIA" as const, candidacyRole: "TITULAR" as const, ballotName: "TARCÍSIO", ballotNumber: "22", status: "DEFERIDA" as const, totalNominalVotes: 0 },
+    { id: "c4", personId: "pe7", electionId: "el3", partyId: "p8", candidacyMode: "MAJORITARIA" as const, candidacyRole: "TITULAR" as const, ballotName: "PAES", ballotNumber: "10", status: "DEFERIDA" as const, totalNominalVotes: 0 },
+    { id: "c5", personId: "pe4", electionId: "el1", partyId: "p2", candidacyMode: "MAJORITARIA" as const, candidacyRole: "TITULAR" as const, ballotName: "MARINA", ballotNumber: "13", status: "REQUERIDA" as const, totalNominalVotes: 0 },
+  ];
+  for (const cand of candidacies) {
+    await db.insert(schema.candidacy).values(cand).onConflictDoNothing();
+  }
+
+  // Seed indicator types
+  const indicatorTypes = [
+    { id: "it1", code: "INTENCAO_VOTO", label: "Intenção de Voto", description: "% de intenção de voto no candidato", valueType: "PERCENTAGE" as const, isPerCandidate: true, displayOrder: 1, active: true },
+    { id: "it2", code: "APROVACAO", label: "Aprovação", description: "% que aprova o candidato", valueType: "PERCENTAGE" as const, isPerCandidate: true, displayOrder: 2, active: true },
+    { id: "it3", code: "REJEICAO", label: "Rejeição", description: "% que rejeita o candidato (não votaria de jeito nenhum)", valueType: "PERCENTAGE" as const, isPerCandidate: true, displayOrder: 3, active: true },
+    { id: "it4", code: "BRANCO_NULO", label: "Branco / Nulo / Não vai votar", description: "% que votaria em branco, nulo ou não compareceria", valueType: "PERCENTAGE" as const, isPerCandidate: false, displayOrder: 4, active: true },
+    { id: "it5", code: "INDECISOS", label: "Indecisos", description: "% de eleitores indecisos", valueType: "PERCENTAGE" as const, isPerCandidate: false, displayOrder: 5, active: true },
+    { id: "it6", code: "OUTROS", label: "Outros / Nenhum", description: "% para outros candidatos ou nenhum", valueType: "PERCENTAGE" as const, isPerCandidate: false, displayOrder: 6, active: true },
+    { id: "it7", code: "CONHECIMENTO", label: "Conhecimento (Top of Mind)", description: "% que conhece o candidato espontaneamente", valueType: "PERCENTAGE" as const, isPerCandidate: true, displayOrder: 7, active: true },
+    { id: "it8", code: "AVALIACAO_POSITIVA", label: "Avaliação Positiva", description: "% que avalia positivamente o candidato", valueType: "PERCENTAGE" as const, isPerCandidate: true, displayOrder: 8, active: true },
+    { id: "it9", code: "AVALIACAO_NEGATIVA", label: "Avaliação Negativa", description: "% que avalia negativamente o candidato", valueType: "PERCENTAGE" as const, isPerCandidate: true, displayOrder: 9, active: true },
+    { id: "it10", code: "AVALIACAO_REGULAR", label: "Avaliação Regular", description: "% que avalia regularmente o candidato", valueType: "PERCENTAGE" as const, isPerCandidate: true, displayOrder: 10, active: true },
+  ];
+  for (const it of indicatorTypes) {
+    await db.insert(schema.pollIndicatorType).values(it).onConflictDoNothing();
+  }
+
+  // Seed poll researches
+  const polls = [
+    { id: "pr1", electionCycleId: "ec2026", jurisdictionId: "j0", officeId: "o1", registrationCode: "TSE-2026-001", instituteName: "DataFolha", contractorName: "Folha de S.Paulo", sampleSize: 2073, marginOfError: 2.0, confidenceLevel: 95.0, status: "DIVULGADA" as const, roundNumber: 1, actualReleaseAt: new Date("2026-03-10") },
+    { id: "pr2", electionCycleId: "ec2026", jurisdictionId: "j0", officeId: "o1", registrationCode: "TSE-2026-002", instituteName: "Quaest", contractorName: "CNN Brasil", sampleSize: 2000, marginOfError: 2.2, confidenceLevel: 95.0, status: "DIVULGADA" as const, roundNumber: 1, actualReleaseAt: new Date("2026-03-08") },
+    { id: "pr3", electionCycleId: "ec2026", jurisdictionId: "j0", officeId: "o1", registrationCode: "TSE-2026-003", instituteName: "IPEC", contractorName: "Globo", sampleSize: 2002, marginOfError: 2.1, confidenceLevel: 95.0, status: "DIVULGADA" as const, roundNumber: 1, actualReleaseAt: new Date("2026-03-05") },
+    { id: "pr4", electionCycleId: "ec2026", jurisdictionId: "j1", officeId: "o2", registrationCode: "TSE-2026-004", instituteName: "DataFolha", contractorName: "Folha de S.Paulo", sampleSize: 1500, marginOfError: 2.5, confidenceLevel: 95.0, status: "DIVULGADA" as const, roundNumber: 1, actualReleaseAt: new Date("2026-03-12") },
+  ];
+  for (const p of polls) {
+    await db.insert(schema.pollResearch).values(p).onConflictDoNothing();
+  }
+
+  // Seed poll results (legacy - mantido para compatibilidade com dashboard)
+  const pollResults = [
+    { id: "res1", pollResearchId: "pr1", candidateName: "Lula", personId: "pe2", partyId: "p2", percentage: 41.0, position: 1, tendency: "ESTAVEL" as const },
+    { id: "res2", pollResearchId: "pr1", candidateName: "Bolsonaro", personId: "pe1", partyId: "p1", percentage: 37.0, position: 2, tendency: "SUBINDO" as const },
+    { id: "res3", pollResearchId: "pr1", candidateName: "Tarcísio", personId: "pe6", partyId: "p1", percentage: 12.0, position: 3, tendency: "SUBINDO" as const },
+    { id: "res4", pollResearchId: "pr1", candidateName: "Ciro", personId: "pe3", partyId: "p4", percentage: 5.0, position: 4, tendency: "CAINDO" as const },
+    { id: "res5", pollResearchId: "pr1", candidateName: "Branco/Nulo/ND", partyId: null, percentage: 5.0, position: 5, tendency: "ESTAVEL" as const },
+    { id: "res6", pollResearchId: "pr2", candidateName: "Lula", personId: "pe2", partyId: "p2", percentage: 39.0, position: 1, tendency: "CAINDO" as const },
+    { id: "res7", pollResearchId: "pr2", candidateName: "Bolsonaro", personId: "pe1", partyId: "p1", percentage: 38.0, position: 2, tendency: "SUBINDO" as const },
+    { id: "res8", pollResearchId: "pr2", candidateName: "Tarcísio", personId: "pe6", partyId: "p1", percentage: 14.0, position: 3, tendency: "SUBINDO" as const },
+    { id: "res9", pollResearchId: "pr2", candidateName: "Ciro", personId: "pe3", partyId: "p4", percentage: 4.0, position: 4, tendency: "CAINDO" as const },
+    { id: "res10", pollResearchId: "pr3", candidateName: "Lula", personId: "pe2", partyId: "p2", percentage: 43.0, position: 1, tendency: "SUBINDO" as const },
+    { id: "res11", pollResearchId: "pr3", candidateName: "Bolsonaro", personId: "pe1", partyId: "p1", percentage: 35.0, position: 2, tendency: "CAINDO" as const },
+    { id: "res12", pollResearchId: "pr3", candidateName: "Tarcísio", personId: "pe6", partyId: "p1", percentage: 11.0, position: 3, tendency: "ESTAVEL" as const },
+    { id: "res13", pollResearchId: "pr3", candidateName: "Ciro", personId: "pe3", partyId: "p4", percentage: 6.0, position: 4, tendency: "ESTAVEL" as const },
+    { id: "res14", pollResearchId: "pr4", candidateName: "Tarcísio", personId: "pe6", partyId: "p1", percentage: 54.0, position: 1, tendency: "SUBINDO" as const },
+    { id: "res15", pollResearchId: "pr4", candidateName: "Guilherme Boulos", partyId: "p2", percentage: 28.0, position: 2, tendency: "CAINDO" as const },
+    { id: "res16", pollResearchId: "pr4", candidateName: "Outros", partyId: null, percentage: 18.0, position: 3, tendency: "ESTAVEL" as const },
+  ];
+  for (const r of pollResults) {
+    await db.insert(schema.pollResult).values(r).onConflictDoNothing();
+  }
+
+  // Seed cenários da pesquisa pr1 (DataFolha - Presidência Nacional)
+  const scenarios = [
+    { id: "sc1", pollResearchId: "pr1", name: "Espontâneo", scenarioType: "ESPONTANEO" as const, description: "Candidatos sem apresentação prévia de nomes", orderIndex: 0 },
+    { id: "sc2", pollResearchId: "pr1", name: "Estimulado 1", scenarioType: "ESTIMULADO" as const, description: "Cenário com candidatos declarados: Lula, Bolsonaro, Tarcísio, Ciro", orderIndex: 1 },
+    { id: "sc3", pollResearchId: "pr1", name: "Estimulado 2 (sem Bolsonaro)", scenarioType: "ESTIMULADO" as const, description: "Cenário alternativo sem Bolsonaro: Lula, Tarcísio, Ciro", orderIndex: 2 },
+    { id: "sc4", pollResearchId: "pr1", name: "Rejeição", scenarioType: "REJEICAO" as const, description: "Em quem definitivamente NÃO votaria", orderIndex: 3 },
+    // Quaest - pr2
+    { id: "sc5", pollResearchId: "pr2", name: "Espontâneo", scenarioType: "ESPONTANEO" as const, description: "Cenário espontâneo", orderIndex: 0 },
+    { id: "sc6", pollResearchId: "pr2", name: "Estimulado 1", scenarioType: "ESTIMULADO" as const, description: "Lula, Bolsonaro, Tarcísio, Ciro, Marina", orderIndex: 1 },
+    { id: "sc7", pollResearchId: "pr2", name: "Rejeição", scenarioType: "REJEICAO" as const, description: "Rejeição por candidato", orderIndex: 2 },
+    // SP Governador - pr4
+    { id: "sc8", pollResearchId: "pr4", name: "Estimulado 1", scenarioType: "ESTIMULADO" as const, description: "Tarcísio vs Boulos e outros", orderIndex: 0 },
+    { id: "sc9", pollResearchId: "pr4", name: "Rejeição SP", scenarioType: "REJEICAO" as const, description: "Rejeição Governador SP", orderIndex: 1 },
+  ];
+  for (const s of scenarios) {
+    await db.insert(schema.pollScenario).values(s).onConflictDoNothing();
+  }
+
+  // Candidatos do cenário Estimulado 1 (sc2 - DataFolha)
+  const scenCandidates = [
+    { id: "scc1", pollScenarioId: "sc2", personId: "pe2", candidateName: "Lula", partyAcronym: "PT", partyColorHex: "#dc2626", orderIndex: 0, tendency: "ESTAVEL" as const },
+    { id: "scc2", pollScenarioId: "sc2", personId: "pe1", candidateName: "Bolsonaro", partyAcronym: "PL", partyColorHex: "#1a56db", orderIndex: 1, tendency: "SUBINDO" as const },
+    { id: "scc3", pollScenarioId: "sc2", personId: "pe6", candidateName: "Tarcísio", partyAcronym: "PL", partyColorHex: "#1a56db", orderIndex: 2, tendency: "SUBINDO" as const },
+    { id: "scc4", pollScenarioId: "sc2", personId: "pe3", candidateName: "Ciro Gomes", partyAcronym: "PDT", partyColorHex: "#7c3aed", orderIndex: 3, tendency: "CAINDO" as const },
+    { id: "scc5", pollScenarioId: "sc2", candidateName: "Branco / Nulo", partyAcronym: null, orderIndex: 4, tendency: "ESTAVEL" as const },
+    { id: "scc6", pollScenarioId: "sc2", candidateName: "Indecisos", partyAcronym: null, orderIndex: 5, tendency: "ESTAVEL" as const },
+    // Estimulado 2 (sc3 - sem Bolsonaro)
+    { id: "scc7", pollScenarioId: "sc3", personId: "pe2", candidateName: "Lula", partyAcronym: "PT", partyColorHex: "#dc2626", orderIndex: 0, tendency: "SUBINDO" as const },
+    { id: "scc8", pollScenarioId: "sc3", personId: "pe6", candidateName: "Tarcísio", partyAcronym: "PL", partyColorHex: "#1a56db", orderIndex: 1, tendency: "SUBINDO" as const },
+    { id: "scc9", pollScenarioId: "sc3", personId: "pe3", candidateName: "Ciro Gomes", partyAcronym: "PDT", partyColorHex: "#7c3aed", orderIndex: 2, tendency: "CAINDO" as const },
+    { id: "scc10", pollScenarioId: "sc3", candidateName: "Branco / Nulo", orderIndex: 3, tendency: "ESTAVEL" as const },
+    // Rejeição (sc4)
+    { id: "scc11", pollScenarioId: "sc4", personId: "pe1", candidateName: "Bolsonaro", partyAcronym: "PL", partyColorHex: "#1a56db", orderIndex: 0, tendency: "ESTAVEL" as const },
+    { id: "scc12", pollScenarioId: "sc4", personId: "pe2", candidateName: "Lula", partyAcronym: "PT", partyColorHex: "#dc2626", orderIndex: 1, tendency: "ESTAVEL" as const },
+    { id: "scc13", pollScenarioId: "sc4", personId: "pe6", candidateName: "Tarcísio", partyAcronym: "PL", partyColorHex: "#1a56db", orderIndex: 2, tendency: "CAINDO" as const },
+    { id: "scc14", pollScenarioId: "sc4", personId: "pe3", candidateName: "Ciro Gomes", partyAcronym: "PDT", partyColorHex: "#7c3aed", orderIndex: 3, tendency: "ESTAVEL" as const },
+    // Quaest Estimulado 1 (sc6)
+    { id: "scc15", pollScenarioId: "sc6", personId: "pe2", candidateName: "Lula", partyAcronym: "PT", partyColorHex: "#dc2626", orderIndex: 0, tendency: "CAINDO" as const },
+    { id: "scc16", pollScenarioId: "sc6", personId: "pe1", candidateName: "Bolsonaro", partyAcronym: "PL", partyColorHex: "#1a56db", orderIndex: 1, tendency: "SUBINDO" as const },
+    { id: "scc17", pollScenarioId: "sc6", personId: "pe6", candidateName: "Tarcísio", partyAcronym: "PL", partyColorHex: "#1a56db", orderIndex: 2, tendency: "SUBINDO" as const },
+    { id: "scc18", pollScenarioId: "sc6", personId: "pe3", candidateName: "Ciro Gomes", partyAcronym: "PDT", partyColorHex: "#7c3aed", orderIndex: 3, tendency: "CAINDO" as const },
+    { id: "scc19", pollScenarioId: "sc6", personId: "pe4", candidateName: "Marina Silva", partyAcronym: "REDE", partyColorHex: "#059669", orderIndex: 4, tendency: "ESTAVEL" as const },
+    // SP Governador (sc8)
+    { id: "scc20", pollScenarioId: "sc8", personId: "pe6", candidateName: "Tarcísio", partyAcronym: "PL", partyColorHex: "#1a56db", orderIndex: 0, tendency: "SUBINDO" as const },
+    { id: "scc21", pollScenarioId: "sc8", candidateName: "Guilherme Boulos", partyAcronym: "PSOL", partyColorHex: "#dc2626", orderIndex: 1, tendency: "CAINDO" as const },
+    { id: "scc22", pollScenarioId: "sc8", candidateName: "Outros", orderIndex: 2, tendency: "ESTAVEL" as const },
+  ];
+  for (const sc of scenCandidates) {
+    await db.insert(schema.pollScenarioCandidate).values(sc).onConflictDoNothing();
+  }
+
+  // Valores de indicadores - cenário Estimulado 1 DataFolha (sc2)
+  const indicatorValues = [
+    // INTENÇÃO DE VOTO por candidato (sc2)
+    { id: "iv1", pollScenarioId: "sc2", pollScenarioCandidateId: "scc1", indicatorTypeId: "it1", value: 41.0 },
+    { id: "iv2", pollScenarioId: "sc2", pollScenarioCandidateId: "scc2", indicatorTypeId: "it1", value: 37.0 },
+    { id: "iv3", pollScenarioId: "sc2", pollScenarioCandidateId: "scc3", indicatorTypeId: "it1", value: 12.0 },
+    { id: "iv4", pollScenarioId: "sc2", pollScenarioCandidateId: "scc4", indicatorTypeId: "it1", value: 5.0 },
+    // APROVAÇÃO por candidato (sc2)
+    { id: "iv5", pollScenarioId: "sc2", pollScenarioCandidateId: "scc1", indicatorTypeId: "it2", value: 52.0 },
+    { id: "iv6", pollScenarioId: "sc2", pollScenarioCandidateId: "scc2", indicatorTypeId: "it2", value: 44.0 },
+    { id: "iv7", pollScenarioId: "sc2", pollScenarioCandidateId: "scc3", indicatorTypeId: "it2", value: 38.0 },
+    { id: "iv8", pollScenarioId: "sc2", pollScenarioCandidateId: "scc4", indicatorTypeId: "it2", value: 22.0 },
+    // REJEIÇÃO por candidato (sc2)
+    { id: "iv9", pollScenarioId: "sc2", pollScenarioCandidateId: "scc1", indicatorTypeId: "it3", value: 39.0 },
+    { id: "iv10", pollScenarioId: "sc2", pollScenarioCandidateId: "scc2", indicatorTypeId: "it3", value: 47.0 },
+    { id: "iv11", pollScenarioId: "sc2", pollScenarioCandidateId: "scc3", indicatorTypeId: "it3", value: 18.0 },
+    { id: "iv12", pollScenarioId: "sc2", pollScenarioCandidateId: "scc4", indicatorTypeId: "it3", value: 31.0 },
+    // BRANCO/NULO e INDECISOS (indicadores gerais - sem candidato)
+    { id: "iv13", pollScenarioId: "sc2", pollScenarioCandidateId: null, indicatorTypeId: "it4", value: 5.0 },
+    { id: "iv14", pollScenarioId: "sc2", pollScenarioCandidateId: null, indicatorTypeId: "it5", value: 4.0 },
+    // Rejeição sc4
+    { id: "iv15", pollScenarioId: "sc4", pollScenarioCandidateId: "scc11", indicatorTypeId: "it3", value: 51.0 },
+    { id: "iv16", pollScenarioId: "sc4", pollScenarioCandidateId: "scc12", indicatorTypeId: "it3", value: 42.0 },
+    { id: "iv17", pollScenarioId: "sc4", pollScenarioCandidateId: "scc13", indicatorTypeId: "it3", value: 16.0 },
+    { id: "iv18", pollScenarioId: "sc4", pollScenarioCandidateId: "scc14", indicatorTypeId: "it3", value: 35.0 },
+    // Intenção sc6 Quaest
+    { id: "iv19", pollScenarioId: "sc6", pollScenarioCandidateId: "scc15", indicatorTypeId: "it1", value: 39.0 },
+    { id: "iv20", pollScenarioId: "sc6", pollScenarioCandidateId: "scc16", indicatorTypeId: "it1", value: 38.0 },
+    { id: "iv21", pollScenarioId: "sc6", pollScenarioCandidateId: "scc17", indicatorTypeId: "it1", value: 14.0 },
+    { id: "iv22", pollScenarioId: "sc6", pollScenarioCandidateId: "scc18", indicatorTypeId: "it1", value: 4.0 },
+    { id: "iv23", pollScenarioId: "sc6", pollScenarioCandidateId: "scc19", indicatorTypeId: "it1", value: 3.0 },
+    { id: "iv24", pollScenarioId: "sc6", pollScenarioCandidateId: null, indicatorTypeId: "it4", value: 6.0 },
+    { id: "iv25", pollScenarioId: "sc6", pollScenarioCandidateId: null, indicatorTypeId: "it5", value: 6.0 },
+    // Estimulado 2 sc3
+    { id: "iv26", pollScenarioId: "sc3", pollScenarioCandidateId: "scc7", indicatorTypeId: "it1", value: 47.0 },
+    { id: "iv27", pollScenarioId: "sc3", pollScenarioCandidateId: "scc8", indicatorTypeId: "it1", value: 28.0 },
+    { id: "iv28", pollScenarioId: "sc3", pollScenarioCandidateId: "scc9", indicatorTypeId: "it1", value: 7.0 },
+    { id: "iv29", pollScenarioId: "sc3", pollScenarioCandidateId: null, indicatorTypeId: "it4", value: 6.0 },
+    { id: "iv30", pollScenarioId: "sc3", pollScenarioCandidateId: null, indicatorTypeId: "it5", value: 12.0 },
+    // SP Governador sc8
+    { id: "iv31", pollScenarioId: "sc8", pollScenarioCandidateId: "scc20", indicatorTypeId: "it1", value: 54.0 },
+    { id: "iv32", pollScenarioId: "sc8", pollScenarioCandidateId: "scc21", indicatorTypeId: "it1", value: 28.0 },
+    { id: "iv33", pollScenarioId: "sc8", pollScenarioCandidateId: "scc22", indicatorTypeId: "it1", value: 18.0 },
+    { id: "iv34", pollScenarioId: "sc8", pollScenarioCandidateId: "scc20", indicatorTypeId: "it2", value: 61.0 },
+    { id: "iv35", pollScenarioId: "sc8", pollScenarioCandidateId: "scc21", indicatorTypeId: "it2", value: 33.0 },
+    { id: "iv36", pollScenarioId: "sc8", pollScenarioCandidateId: "scc20", indicatorTypeId: "it3", value: 30.0 },
+    { id: "iv37", pollScenarioId: "sc8", pollScenarioCandidateId: "scc21", indicatorTypeId: "it3", value: 52.0 },
+    { id: "iv38", pollScenarioId: "sc8", pollScenarioCandidateId: null, indicatorTypeId: "it4", value: 5.0 },
+    { id: "iv39", pollScenarioId: "sc8", pollScenarioCandidateId: null, indicatorTypeId: "it5", value: 8.0 },
+  ];
+  for (const iv of indicatorValues) {
+    await db.insert(schema.pollIndicatorValue).values(iv).onConflictDoNothing();
+  }
+
+  // Seed electoral calendar 2026
+  const calendarEvents = [
+    { id: "cal1", electionCycleId: "ec2026", eventDate: "2026-01-01", title: "Início registro de pesquisas eleitorais", description: "Toda pesquisa eleitoral deve ser registrada no TSE a partir desta data", category: "CADASTRO" as const, isDeadline: false, legalBasis: "Resolução TSE 23.610/2019" },
+    { id: "cal2", electionCycleId: "ec2026", eventDate: "2026-04-06", title: "Prazo de desincompatibilização (6 meses)", description: "Prazo para afastamento de cargos públicos (hipóteses gerais)", category: "FILIACAO" as const, isDeadline: true, legalBasis: "LC 64/1990" },
+    { id: "cal3", electionCycleId: "ec2026", eventDate: "2026-04-06", title: "Prazo para filiação partidária", description: "Último dia para filiação com efeito para as eleições de 2026", category: "FILIACAO" as const, isDeadline: true, legalBasis: "CF art. 14 §3º, V" },
+    { id: "cal4", electionCycleId: "ec2026", eventDate: "2026-05-06", title: "Prazo para alistamento eleitoral", description: "Último dia para alistamento, transferência e revisão do cadastro", category: "CADASTRO" as const, isDeadline: true, legalBasis: "TSE - Calendário Eleitoral 2026" },
+    { id: "cal5", electionCycleId: "ec2026", eventDate: "2026-07-20", title: "Início das convenções partidárias", description: "Partidos e federações podem iniciar as convenções para escolha de candidatos", category: "CONVENCAO" as const, isDeadline: false, legalBasis: "Código Eleitoral art. 8º" },
+    { id: "cal6", electionCycleId: "ec2026", eventDate: "2026-08-05", title: "Fim das convenções partidárias", description: "Último dia para realização das convenções", category: "CONVENCAO" as const, isDeadline: true, legalBasis: "Código Eleitoral art. 8º" },
+    { id: "cal7", electionCycleId: "ec2026", eventDate: "2026-08-15", title: "Prazo final para registro de candidaturas", description: "Último dia para pedido de registro de candidatura no TSE/TREs — até 19h", category: "REGISTRO" as const, isDeadline: true, legalBasis: "Lei 9.504/97 art. 11" },
+    { id: "cal8", electionCycleId: "ec2026", eventDate: "2026-08-16", title: "Início da campanha eleitoral", description: "Propaganda eleitoral permitida a partir desta data, inclusive na internet", category: "CAMPANHA" as const, isDeadline: false, legalBasis: "Lei 9.504/97 art. 36" },
+    { id: "cal9", electionCycleId: "ec2026", eventDate: "2026-08-30", title: "Início do HGPE (1º turno)", description: "Horário Gratuito de Propaganda Eleitoral em rádio e TV — 1º turno", category: "CAMPANHA" as const, isDeadline: false, legalBasis: "Lei 9.504/97 art. 47" },
+    { id: "cal10", electionCycleId: "ec2026", eventDate: "2026-09-13", title: "Prazo para prestação parcial de contas", description: "Candidatos devem enviar prestação parcial de contas", category: "CONTAS" as const, isDeadline: true, legalBasis: "Resolução TSE 23.607/2019" },
+    { id: "cal11", electionCycleId: "ec2026", eventDate: "2026-10-01", title: "Fim do HGPE — 1º turno", description: "Último dia do horário eleitoral gratuito antes do 1º turno", category: "CAMPANHA" as const, isDeadline: false, legalBasis: "Lei 9.504/97" },
+    { id: "cal12", electionCycleId: "ec2026", eventDate: "2026-10-04", title: "1º TURNO DAS ELEIÇÕES", description: "Votação — 1º turno para todos os cargos", category: "VOTACAO" as const, isDeadline: false, legalBasis: "CE art. 1º" },
+    { id: "cal13", electionCycleId: "ec2026", eventDate: "2026-10-25", title: "2º TURNO DAS ELEIÇÕES", description: "Votação — 2º turno (Presidente e Governadores)", category: "VOTACAO" as const, isDeadline: false, legalBasis: "CF art. 77" },
+    { id: "cal14", electionCycleId: "ec2026", eventDate: "2026-11-03", title: "Prazo para prestação de contas — 1º turno", description: "Prazo para envio das contas do 1º turno", category: "CONTAS" as const, isDeadline: true, legalBasis: "Resolução TSE 23.607/2019" },
+    { id: "cal15", electionCycleId: "ec2026", eventDate: "2026-11-14", title: "Prazo para prestação de contas — 2º turno", description: "Prazo consolidado para envio das contas dos dois turnos", category: "CONTAS" as const, isDeadline: true, legalBasis: "Resolução TSE 23.607/2019" },
+    { id: "cal16", electionCycleId: "ec2026", eventDate: "2026-12-18", title: "Prazo máximo para diplomação", description: "Último dia para diplomação dos eleitos", category: "DIPLOMACAO" as const, isDeadline: true, legalBasis: "CE art. 215" },
+  ];
+  for (const e of calendarEvents) {
+    await db.insert(schema.electoralCalendar).values(e).onConflictDoNothing();
+  }
+
+  // Seed alerts
+  const alertsData = [
+    { id: "al1", title: "Nova pesquisa registrada", message: "DataFolha registrou nova pesquisa presidencial (TSE-2026-001)", severity: "INFO" as const, category: "PESQUISA" as const, read: false, userId: null },
+    { id: "al2", title: "ALERTA: Prazo crítico aproximando", message: "Prazo para filiação partidária se encerra em 6 de abril de 2026", severity: "WARNING" as const, category: "ELEICAO" as const, read: false, userId: null },
+    { id: "al3", title: "Candidatura impugnada", message: "Candidatura nº 22 (SP-GOV) está sob recurso no TRE-SP", severity: "CRITICAL" as const, category: "JURIDICO" as const, read: false, userId: null },
+  ];
+  for (const a of alertsData) {
+    await db.insert(schema.alert).values(a).onConflictDoNothing();
+  }
+
+  // Seed fake news
+  const fakeNewsItems = [
+    {
+      id: "fn1", title: "FALSO: Candidato X admite fraude em vídeo editado", platform: "WHATSAPP" as const,
+      content: "Um vídeo circula no WhatsApp mostrando o candidato admitindo esquemas de corrupção. A gravação foi editada digitalmente — o candidato na verdade falava sobre o combate à corrupção em seu governo.",
+      summary: "Vídeo manipulado com corte seletivo de declaração do candidato.", sourceName: "Grupos de WhatsApp", sourceAuthor: "Desconhecido",
+      category: "MANIPULACAO" as const, severity: "CRITICA" as const, status: "VERIFICADO_FALSO" as const,
+      reach: 850000, views: 1200000, shares: 92000, likes: 45000, engagement: 140000, comments: 3000,
+      viralityIndex: 87.3, aiRiskScore: 92.0, detectedAt: new Date("2026-03-10"), publishedAt: new Date("2026-03-09"),
+      factCheckOrg: "Agência Lupa", factCheckSummary: "O vídeo foi editado para inverter o sentido da fala. Verificado FALSO.",
+    },
+    {
+      id: "fn2", title: "Candidata teria nascido fora do Brasil — urna seria anulada", platform: "TELEGRAM" as const,
+      content: "Mensagem viral afirma que a candidata Y não tem nacionalidade brasileira e que sua candidatura seria nula. Todas as documentações foram verificadas pelo TSE.",
+      summary: "Desinformação sobre elegibilidade de candidata para anular votos.", sourceName: "Canal 'Eleições Verdade'", sourceAuthor: "@anonimopatriot",
+      category: "CONTEUDO_FALSO" as const, severity: "ALTA" as const, status: "VERIFICADO_FALSO" as const,
+      reach: 320000, views: 480000, shares: 28000, likes: 15000, engagement: 46000, comments: 3000,
+      viralityIndex: 71.2, aiRiskScore: 78.0, detectedAt: new Date("2026-03-08"), publishedAt: new Date("2026-03-07"),
+      factCheckOrg: "Aos Fatos", factCheckSummary: "TSE confirmou que toda documentação está regular. FALSO.",
+    },
+    {
+      id: "fn3", title: "Foto adulterada mostra candidato em reunião com traficantes", platform: "INSTAGRAM" as const,
+      content: "Imagem circula nas redes sociais mostrando candidato ao governo estadual em reunião com líderes criminosos. A foto foi manipulada com deepfake.",
+      summary: "Imagem sintética (deepfake) posicionando candidato em contexto criminoso.", sourceName: "@denunciabrasil", sourceAuthor: "@denunciabrasil",
+      category: "CONTEUDO_FALSO" as const, severity: "CRITICA" as const, status: "MONITORANDO" as const,
+      reach: 560000, views: 890000, shares: 67000, likes: 89000, engagement: 161000, comments: 5000,
+      viralityIndex: 93.5, aiRiskScore: 95.0, detectedAt: new Date("2026-03-12"), publishedAt: new Date("2026-03-12"),
+    },
+    {
+      id: "fn4", title: "Urnas eletrônicas foram fraudadas — votação já está definida", platform: "X_TWITTER" as const,
+      content: "Thread viral afirma que as urnas eletrônicas do TSE foram hackeadas e o resultado já estaria pré-definido. Nenhuma evidência técnica foi apresentada.",
+      summary: "Desinformação sistêmica sobre segurança das urnas eletrônicas.", sourceName: "Twitter/X", sourceAuthor: "@verdadeiro_eleitor",
+      category: "DESINFORMACAO" as const, severity: "CRITICA" as const, status: "MONITORANDO" as const,
+      reach: 2100000, views: 3800000, shares: 240000, likes: 320000, engagement: 580000, comments: 42000,
+      viralityIndex: 98.7, aiRiskScore: 99.0, detectedAt: new Date("2026-03-13"), publishedAt: new Date("2026-03-13"),
+    },
+    {
+      id: "fn5", title: "TSE teria proibido candidato de fazer campanha — boato falso", platform: "FACEBOOK" as const,
+      content: "Post viral afirma que o TSE teria suspendido a campanha do candidato Z por decisão liminar. Nenhuma decisão do tipo foi proferida.",
+      summary: "Boato sobre suspensão judicial de candidatura.", sourceName: "Grupo 'Eleições 2026 Brasil'", sourceAuthor: "Conta anônima",
+      category: "CONTEUDO_ENGANOSO" as const, severity: "MEDIA" as const, status: "VERIFICADO_ENGANOSO" as const,
+      reach: 95000, views: 142000, shares: 8900, likes: 12000, engagement: 22000, comments: 1100,
+      viralityIndex: 48.2, aiRiskScore: 55.0, detectedAt: new Date("2026-03-11"), publishedAt: new Date("2026-03-10"),
+      factCheckOrg: "UOL Confere", factCheckSummary: "TSE negou qualquer decisão do tipo. ENGANOSO.",
+    },
+  ];
+  for (const fn of fakeNewsItems) {
+    await db.insert(schema.fakeNews).values(fn).onConflictDoNothing();
+  }
+
+  // Seed fake news media
+  const fnMedia = [
+    { id: "fnm1", fakeNewsId: "fn1", mediaType: "VIDEO" as const, url: "https://www.w3schools.com/html/mov_bbb.mp4", thumbnailUrl: "https://picsum.photos/seed/fn1/400/220", caption: "Vídeo original manipulado — duração 0:47", orderIndex: 0 },
+    { id: "fnm2", fakeNewsId: "fn1", mediaType: "SCREENSHOT" as const, url: "https://picsum.photos/seed/fn1b/400/300", caption: "Print da mensagem viral no WhatsApp", orderIndex: 1 },
+    { id: "fnm3", fakeNewsId: "fn2", mediaType: "IMAGE" as const, url: "https://picsum.photos/seed/fn2/400/300", caption: "Print do post no Telegram", orderIndex: 0 },
+    { id: "fnm4", fakeNewsId: "fn3", mediaType: "IMAGE" as const, url: "https://picsum.photos/seed/fn3/400/400", caption: "Foto deepfake gerada por IA", orderIndex: 0 },
+    { id: "fnm5", fakeNewsId: "fn4", mediaType: "SCREENSHOT" as const, url: "https://picsum.photos/seed/fn4/400/300", caption: "Thread viral no X/Twitter", orderIndex: 0 },
+    { id: "fnm6", fakeNewsId: "fn4", mediaType: "IMAGE" as const, url: "https://picsum.photos/seed/fn4b/600/300", caption: "Infográfico falso circulando", orderIndex: 1 },
+  ];
+  for (const m of fnMedia) { await db.insert(schema.fakeNewsMedia).values(m).onConflictDoNothing(); }
+
+  // Seed fake news entities
+  const fnEntities = [
+    { id: "fne1", fakeNewsId: "fn1", entityType: "CANDIDATO" as const, entityName: "Candidato Fictício X", role: "ALVO" as const, sentiment: "NEGATIVO" as const, excerptText: "...admite fraude em vídeo editado..." },
+    { id: "fne2", fakeNewsId: "fn1", entityType: "INSTITUICAO" as const, entityName: "TSE — Tribunal Superior Eleitoral", role: "MENCIONADO" as const, sentiment: "NEUTRO" as const },
+    { id: "fne3", fakeNewsId: "fn2", entityType: "CANDIDATO" as const, entityName: "Candidata Fictícia Y", role: "ALVO" as const, sentiment: "NEGATIVO" as const, excerptText: "...não teria nascido no Brasil..." },
+    { id: "fne4", fakeNewsId: "fn3", entityType: "CANDIDATO" as const, entityName: "Candidato Fictício Gov", role: "ALVO" as const, sentiment: "DIFAMATORIO" as const, excerptText: "...reunião com traficantes..." },
+    { id: "fne5", fakeNewsId: "fn3", entityType: "ORGANIZACAO" as const, entityName: "Facção Criminosa (não identificada)", role: "MENCIONADO" as const, sentiment: "NEGATIVO" as const },
+    { id: "fne6", fakeNewsId: "fn4", entityType: "INSTITUICAO" as const, entityName: "TSE — Tribunal Superior Eleitoral", role: "ALVO" as const, sentiment: "NEGATIVO" as const, excerptText: "...urnas foram hackeadas..." },
+    { id: "fne7", fakeNewsId: "fn4", entityType: "EVENTO" as const, entityName: "Eleições Gerais 2026", role: "MENCIONADO" as const, sentiment: "NEGATIVO" as const },
+    { id: "fne8", fakeNewsId: "fn5", entityType: "CANDIDATO" as const, entityName: "Candidato Fictício Z", role: "ALVO" as const, sentiment: "NEGATIVO" as const },
+  ];
+  for (const e of fnEntities) { await db.insert(schema.fakeNewsEntity).values(e).onConflictDoNothing(); }
+
+  // Seed fake news candidates
+  const fnCandidates = [
+    { id: "fnc1", fakeNewsId: "fn1", candidateName: "Adversário do Candidato X", partyAcronym: "???", partyColorHex: "#dc2626", role: "PUBLICOU" as const, notes: "Conta suspeita criada 3 dias antes" },
+    { id: "fnc2", fakeNewsId: "fn3", candidateName: "Partido Adversário (conta suspeita)", partyAcronym: "—", partyColorHex: "#6b7280", role: "COMPARTILHOU" as const },
+    { id: "fnc3", fakeNewsId: "fn1", candidateName: "Candidato Fictício X", partyAcronym: "PT", partyColorHex: "#dc2626", role: "FOI_ALVO" as const, notes: "Vítima da desinformação" },
+  ];
+  for (const fc of fnCandidates) { await db.insert(schema.fakeNewsCandidate).values(fc).onConflictDoNothing(); }
+
+  return c.json({ message: "Seed executado com sucesso!", entities: { cycles: 1, elections: 4, parties: 8, persons: 8, candidacies: 5, polls: 4, scenarios: 9, scenarioCandidates: 22, indicatorTypes: 10, indicatorValues: 39, calendarEvents: 16, alerts: 3, fakeNews: 5, fnMedia: 6, fnEntities: 8, fnCandidates: 3 } });
+});
+
+export default app;

@@ -1,0 +1,739 @@
+import {
+  sqliteTable,
+  text,
+  integer,
+  real,
+  index,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+
+// =========================================================
+// BETTER AUTH - Users, Sessions, Accounts
+// =========================================================
+
+export const user = sqliteTable("user", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  email: text("email").notNull().unique(),
+  emailVerified: integer("email_verified", { mode: "boolean" }).notNull().default(false),
+  image: text("image"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  role: text("role", { enum: ["SUPERADMIN", "ADMIN", "ANALISTA", "OPERADOR", "VISUALIZADOR"] }).notNull().default("VISUALIZADOR"),
+  active: integer("active", { mode: "boolean" }).notNull().default(true),
+  lastLoginAt: integer("last_login_at", { mode: "timestamp" }),
+});
+
+export const session = sqliteTable("session", {
+  id: text("id").primaryKey(),
+  expiresAt: integer("expires_at", { mode: "timestamp" }).notNull(),
+  token: text("token").notNull().unique(),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  ipAddress: text("ip_address"),
+  userAgent: text("user_agent"),
+  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+});
+
+export const account = sqliteTable("account", {
+  id: text("id").primaryKey(),
+  accountId: text("account_id").notNull(),
+  providerId: text("provider_id").notNull(),
+  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+  accessToken: text("access_token"),
+  refreshToken: text("refresh_token"),
+  idToken: text("id_token"),
+  accessTokenExpiresAt: integer("access_token_expires_at", { mode: "timestamp" }),
+  refreshTokenExpiresAt: integer("refresh_token_expires_at", { mode: "timestamp" }),
+  scope: text("scope"),
+  password: text("password"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
+
+export const verification = sqliteTable("verification", {
+  id: text("id").primaryKey(),
+  identifier: text("identifier").notNull(),
+  value: text("value").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+});
+
+// =========================================================
+// SISTEMA DE AUDITORIA / LOGS
+// =========================================================
+
+export const auditLog = sqliteTable("audit_log", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").references(() => user.id),
+  userEmail: text("user_email"),
+  action: text("action").notNull(),
+  entity: text("entity").notNull(),
+  entityId: text("entity_id"),
+  details: text("details"),
+  ipAddress: text("ip_address"),
+  userAgent: text("user_agent"),
+  severity: text("severity", { enum: ["INFO", "WARNING", "CRITICAL", "ERROR"] }).notNull().default("INFO"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_audit_user").on(t.userId),
+  index("idx_audit_entity").on(t.entity, t.entityId),
+  index("idx_audit_created").on(t.createdAt),
+]);
+
+// =========================================================
+// CICLOS ELEITORAIS
+// =========================================================
+
+export const electionCycle = sqliteTable("election_cycle", {
+  id: text("id").primaryKey(),
+  electionYear: integer("election_year").notNull().unique(),
+  electionKind: text("election_kind", { enum: ["GERAL", "MUNICIPAL", "SUPLEMENTAR"] }).notNull(),
+  firstRoundDate: text("first_round_date").notNull(),
+  secondRoundDate: text("second_round_date"),
+  description: text("description"),
+  officialNormRef: text("official_norm_ref"),
+  status: text("status", { enum: ["PLANEJADO", "EM_ANDAMENTO", "ENCERRADO"] }).notNull().default("PLANEJADO"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
+
+// =========================================================
+// JURISDIÇÕES
+// =========================================================
+
+export const jurisdictionType = sqliteTable("jurisdiction_type", {
+  id: text("id").primaryKey(),
+  code: text("code").notNull().unique(),
+  name: text("name").notNull(),
+});
+
+export const jurisdiction = sqliteTable("jurisdiction", {
+  id: text("id").primaryKey(),
+  parentId: text("parent_id"),
+  jurisdictionTypeId: text("jurisdiction_type_id").notNull().references(() => jurisdictionType.id),
+  name: text("name").notNull(),
+  shortName: text("short_name"),
+  ufCode: text("uf_code"),
+  ibgeCode: text("ibge_code"),
+  tseCode: text("tse_code"),
+  active: integer("active", { mode: "boolean" }).notNull().default(true),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
+
+// =========================================================
+// CARGOS / ELEIÇÕES
+// =========================================================
+
+export const office = sqliteTable("office", {
+  id: text("id").primaryKey(),
+  code: text("code").notNull().unique(),
+  name: text("name").notNull().unique(),
+  branch: text("branch", { enum: ["EXECUTIVO", "LEGISLATIVO"] }).notNull(),
+  sphere: text("sphere", { enum: ["FEDERAL", "ESTADUAL", "DISTRITAL", "MUNICIPAL"] }).notNull(),
+  electoralSystem: text("electoral_system", { enum: ["MAJORITARIO", "PROPORCIONAL"] }).notNull(),
+  requiresTicket: integer("requires_ticket", { mode: "boolean" }).notNull().default(false),
+  ticketModel: text("ticket_model", { enum: ["NONE", "EXECUTIVE_VICE", "SENATE_2_SUPLENTES"] }).notNull().default("NONE"),
+  minAge: integer("min_age").notNull(),
+  allowsSecondRound: integer("allows_second_round", { mode: "boolean" }).notNull().default(false),
+  active: integer("active", { mode: "boolean" }).notNull().default(true),
+});
+
+export const election = sqliteTable("election", {
+  id: text("id").primaryKey(),
+  electionCycleId: text("election_cycle_id").notNull().references(() => electionCycle.id),
+  jurisdictionId: text("jurisdiction_id").notNull().references(() => jurisdiction.id),
+  officeId: text("office_id").notNull().references(() => office.id),
+  roundNumber: integer("round_number").notNull().default(1),
+  seatsTotal: integer("seats_total").notNull().default(1),
+  electorateTotal: integer("electorate_total"),
+  validVotesTotal: integer("valid_votes_total"),
+  blankVotesTotal: integer("blank_votes_total"),
+  nullVotesTotal: integer("null_votes_total"),
+  abstentionsTotal: integer("abstentions_total"),
+  status: text("status", { enum: ["PLANEJADA", "REGISTRO", "CAMPANHA", "VOTACAO", "APURACAO", "ENCERRADA"] }).notNull().default("PLANEJADA"),
+}, (t) => [
+  index("idx_election_cycle").on(t.electionCycleId),
+  index("idx_election_office").on(t.officeId),
+]);
+
+// =========================================================
+// PARTIDOS
+// =========================================================
+
+export const party = sqliteTable("party", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  acronym: text("acronym").notNull().unique(),
+  electoralNumber: text("electoral_number").notNull().unique(),
+  tseRegistrationDate: text("tse_registration_date"),
+  status: text("status", { enum: ["ATIVO", "SUSPENSO", "CANCELADO"] }).notNull().default("ATIVO"),
+  colorHex: text("color_hex").default("#4B5563"),
+  logoUrl: text("logo_url"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
+
+// =========================================================
+// PESSOAS / CANDIDATOS
+// =========================================================
+
+export const person = sqliteTable("person", {
+  id: text("id").primaryKey(),
+  fullName: text("full_name").notNull(),
+  socialName: text("social_name"),
+  cpf: text("cpf").unique(),
+  birthDate: text("birth_date"),
+  sex: text("sex", { enum: ["M", "F", "OUTRO", "NAO_INFORMADO"] }).notNull().default("NAO_INFORMADO"),
+  email: text("email"),
+  mobilePhone: text("mobile_phone"),
+  photoUrl: text("photo_url"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_person_name").on(t.fullName),
+]);
+
+// =========================================================
+// CANDIDATURAS
+// =========================================================
+
+export const candidacy = sqliteTable("candidacy", {
+  id: text("id").primaryKey(),
+  personId: text("person_id").notNull().references(() => person.id),
+  electionId: text("election_id").notNull().references(() => election.id),
+  partyId: text("party_id").notNull().references(() => party.id),
+  candidacyMode: text("candidacy_mode", { enum: ["MAJORITARIA", "PROPORCIONAL"] }).notNull(),
+  candidacyRole: text("candidacy_role", { enum: ["TITULAR", "VICE", "SUPLENTE1", "SUPLENTE2", "CANDIDATO_PROPORCIONAL"] }).notNull(),
+  ballotName: text("ballot_name").notNull(),
+  ballotNumber: text("ballot_number"),
+  status: text("status", { enum: ["RASCUNHO", "REQUERIDA", "DEFERIDA", "INDEFERIDA", "RENUNCIOU", "CASSADA"] }).notNull().default("RASCUNHO"),
+  incumbent: integer("incumbent", { mode: "boolean" }).notNull().default(false),
+  totalNominalVotes: integer("total_nominal_votes").default(0),
+  resultStatus: text("result_status", { enum: ["ELEITO", "SUPLENTE", "NAO_ELEITO", "2_TURNO", "SUB_JUDICE"] }),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_candidacy_election").on(t.electionId),
+  index("idx_candidacy_party").on(t.partyId),
+  index("idx_candidacy_person").on(t.personId),
+]);
+
+// =========================================================
+// PESQUISAS ELEITORAIS
+// =========================================================
+
+export const pollResearch = sqliteTable("poll_research", {
+  id: text("id").primaryKey(),
+  electionCycleId: text("election_cycle_id").notNull().references(() => electionCycle.id),
+  jurisdictionId: text("jurisdiction_id").notNull().references(() => jurisdiction.id),
+  officeId: text("office_id").references(() => office.id),
+  registrationCode: text("registration_code").notNull().unique(),
+  instituteName: text("institute_name").notNull(),
+  contractorName: text("contractor_name"),
+  registeredAt: integer("registered_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  plannedReleaseAt: integer("planned_release_at", { mode: "timestamp" }),
+  actualReleaseAt: integer("actual_release_at", { mode: "timestamp" }),
+  sampleSize: integer("sample_size"),
+  methodologySummary: text("methodology_summary"),
+  marginOfError: real("margin_of_error"),
+  confidenceLevel: real("confidence_level"),
+  status: text("status", { enum: ["REGISTRADA", "DIVULGADA", "IMPUGNADA", "SUSPENSA", "CANCELADA"] }).notNull().default("REGISTRADA"),
+  scenarioType: text("scenario_type", { enum: ["ESPONTANEA", "ESTIMULADA", "REJEICAO"] }).default("ESTIMULADA"),
+  roundNumber: integer("round_number").default(1),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_poll_cycle").on(t.electionCycleId),
+  index("idx_poll_office").on(t.officeId),
+  index("idx_poll_date").on(t.actualReleaseAt),
+]);
+
+export const pollResult = sqliteTable("poll_result", {
+  id: text("id").primaryKey(),
+  pollResearchId: text("poll_research_id").notNull().references(() => pollResearch.id, { onDelete: "cascade" }),
+  candidacyId: text("candidacy_id").references(() => candidacy.id),
+  personId: text("person_id").references(() => person.id),
+  partyId: text("party_id").references(() => party.id),
+  candidateName: text("candidate_name").notNull(),
+  percentage: real("percentage").notNull(),
+  rawCount: integer("raw_count"),
+  position: integer("position"),
+  tendency: text("tendency", { enum: ["SUBINDO", "ESTAVEL", "CAINDO"] }).default("ESTAVEL"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_poll_result_poll").on(t.pollResearchId),
+]);
+
+// =========================================================
+// CENÁRIOS / INDICADORES DE PESQUISA (novo modelo)
+// =========================================================
+
+// Tipos de indicadores configuráveis (CRUD próprio)
+export const pollIndicatorType = sqliteTable("poll_indicator_type", {
+  id: text("id").primaryKey(),
+  code: text("code").notNull().unique(),
+  label: text("label").notNull(),
+  description: text("description"),
+  valueType: text("value_type", { enum: ["PERCENTAGE", "COUNT", "INDEX"] }).notNull().default("PERCENTAGE"),
+  isPerCandidate: integer("is_per_candidate", { mode: "boolean" }).notNull().default(true),
+  displayOrder: integer("display_order").notNull().default(0),
+  active: integer("active", { mode: "boolean" }).notNull().default(true),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
+
+// Cenários de uma pesquisa (cada pesquisa pode ter múltiplos cenários)
+export const pollScenario = sqliteTable("poll_scenario", {
+  id: text("id").primaryKey(),
+  pollResearchId: text("poll_research_id").notNull().references(() => pollResearch.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),                     // ex: "Estimulado 1", "Espontâneo", "Rejeição"
+  scenarioType: text("scenario_type", {
+    enum: ["ESPONTANEO", "ESTIMULADO", "REJEICAO", "SEGUNDO_TURNO", "OUTRO"],
+  }).notNull().default("ESTIMULADO"),
+  description: text("description"),
+  orderIndex: integer("order_index").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_scenario_poll").on(t.pollResearchId),
+]);
+
+// Candidatos dentro de um cenário específico
+export const pollScenarioCandidate = sqliteTable("poll_scenario_candidate", {
+  id: text("id").primaryKey(),
+  pollScenarioId: text("poll_scenario_id").notNull().references(() => pollScenario.id, { onDelete: "cascade" }),
+  candidacyId: text("candidacy_id").references(() => candidacy.id),
+  personId: text("person_id").references(() => person.id),
+  partyId: text("party_id").references(() => party.id),
+  candidateName: text("candidate_name").notNull(),
+  partyAcronym: text("party_acronym"),
+  partyColorHex: text("party_color_hex"),
+  orderIndex: integer("order_index").notNull().default(0),
+  tendency: text("tendency", { enum: ["SUBINDO", "ESTAVEL", "CAINDO"] }).default("ESTAVEL"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_scenario_candidate_scenario").on(t.pollScenarioId),
+]);
+
+// Valores dos indicadores por candidato por cenário
+export const pollIndicatorValue = sqliteTable("poll_indicator_value", {
+  id: text("id").primaryKey(),
+  pollScenarioId: text("poll_scenario_id").notNull().references(() => pollScenario.id, { onDelete: "cascade" }),
+  pollScenarioCandidateId: text("poll_scenario_candidate_id").references(() => pollScenarioCandidate.id, { onDelete: "cascade" }),
+  indicatorTypeId: text("indicator_type_id").notNull().references(() => pollIndicatorType.id),
+  value: real("value").notNull(),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_indicator_value_scenario").on(t.pollScenarioId),
+  index("idx_indicator_value_candidate").on(t.pollScenarioCandidateId),
+]);
+
+// =========================================================
+// FEDERAÇÕES / COLIGAÇÕES
+// =========================================================
+
+export const federation = sqliteTable("federation", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  acronym: text("acronym").notNull().unique(),
+  tseRegistrationDate: text("tse_registration_date").notNull(),
+  startDate: text("start_date").notNull(),
+  endDate: text("end_date"),
+  status: text("status", { enum: ["ATIVA", "ENCERRADA", "CANCELADA"] }).notNull().default("ATIVA"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
+
+export const federationParty = sqliteTable("federation_party", {
+  id: text("id").primaryKey(),
+  federationId: text("federation_id").notNull().references(() => federation.id),
+  partyId: text("party_id").notNull().references(() => party.id),
+  startDate: text("start_date").notNull(),
+  endDate: text("end_date"),
+});
+
+export const coalition = sqliteTable("coalition", {
+  id: text("id").primaryKey(),
+  electionCycleId: text("election_cycle_id").notNull().references(() => electionCycle.id),
+  jurisdictionId: text("jurisdiction_id").notNull().references(() => jurisdiction.id),
+  officeId: text("office_id").notNull().references(() => office.id),
+  name: text("name").notNull(),
+  acronym: text("acronym"),
+  conventionDate: text("convention_date"),
+  status: text("status", { enum: ["EM_FORMACAO", "ATIVA", "INDEFERIDA", "ENCERRADA"] }).notNull().default("EM_FORMACAO"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
+
+// =========================================================
+// FINANCIAMENTO DE CAMPANHA
+// =========================================================
+
+export const campaignAccount = sqliteTable("campaign_account", {
+  id: text("id").primaryKey(),
+  electionId: text("election_id").notNull().references(() => election.id),
+  candidacyId: text("candidacy_id").references(() => candidacy.id),
+  partyId: text("party_id").references(() => party.id),
+  bankName: text("bank_name"),
+  agencyNumber: text("agency_number"),
+  accountNumber: text("account_number"),
+  openedAt: text("opened_at"),
+  closedAt: text("closed_at"),
+  status: text("status", { enum: ["ABERTA", "ENCERRADA", "BLOQUEADA"] }).notNull().default("ABERTA"),
+});
+
+export const campaignDonation = sqliteTable("campaign_donation", {
+  id: text("id").primaryKey(),
+  campaignAccountId: text("campaign_account_id").notNull().references(() => campaignAccount.id),
+  donorType: text("donor_type", { enum: ["PESSOA_FISICA", "PARTIDO", "FEFC", "FUNDO_PARTIDARIO", "AUTOFINANCIAMENTO", "OUTRO"] }).notNull(),
+  donorName: text("donor_name"),
+  amount: real("amount").notNull(),
+  donatedAt: integer("donated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  inKind: integer("in_kind", { mode: "boolean" }).notNull().default(false),
+  receiptNumber: text("receipt_number"),
+  notes: text("notes"),
+}, (t) => [
+  index("idx_donation_account").on(t.campaignAccountId),
+]);
+
+export const campaignExpense = sqliteTable("campaign_expense", {
+  id: text("id").primaryKey(),
+  campaignAccountId: text("campaign_account_id").notNull().references(() => campaignAccount.id),
+  expenseType: text("expense_type").notNull(),
+  description: text("description").notNull(),
+  paidAt: integer("paid_at", { mode: "timestamp" }),
+  amount: real("amount").notNull(),
+  documentNumber: text("document_number"),
+  notes: text("notes"),
+}, (t) => [
+  index("idx_expense_account").on(t.campaignAccountId),
+]);
+
+// =========================================================
+// ALERTAS / NOTIFICAÇÕES
+// =========================================================
+
+export const alert = sqliteTable("alert", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  message: text("message").notNull(),
+  severity: text("severity", { enum: ["INFO", "WARNING", "CRITICAL", "DANGER"] }).notNull().default("INFO"),
+  category: text("category", { enum: ["PESQUISA", "CANDIDATURA", "FINANCIAMENTO", "JURIDICO", "SISTEMA", "ELEICAO"] }).notNull(),
+  relatedEntityType: text("related_entity_type"),
+  relatedEntityId: text("related_entity_id"),
+  read: integer("read", { mode: "boolean" }).notNull().default(false),
+  userId: text("user_id").references(() => user.id),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  expiresAt: integer("expires_at", { mode: "timestamp" }),
+}, (t) => [
+  index("idx_alert_user").on(t.userId),
+  index("idx_alert_severity").on(t.severity),
+]);
+
+// =========================================================
+// MONITORAMENTO DE MÍDIAS / INTELIGÊNCIA
+// =========================================================
+
+export const mediaMonitor = sqliteTable("media_monitor", {
+  id: text("id").primaryKey(),
+  candidacyId: text("candidacy_id").references(() => candidacy.id),
+  partyId: text("party_id").references(() => party.id),
+  source: text("source").notNull(),
+  platform: text("platform", { enum: ["TV", "RADIO", "JORNAL", "INTERNET", "REDES_SOCIAIS", "OUTRO"] }).notNull(),
+  sentiment: text("sentiment", { enum: ["POSITIVO", "NEUTRO", "NEGATIVO"] }).default("NEUTRO"),
+  mentionCount: integer("mention_count").default(0),
+  engagementScore: real("engagement_score").default(0),
+  monitoredAt: integer("monitored_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  notes: text("notes"),
+}, (t) => [
+  index("idx_media_candidacy").on(t.candidacyId),
+  index("idx_media_date").on(t.monitoredAt),
+]);
+
+// =========================================================
+// CASOS JURÍDICOS
+// =========================================================
+
+export const legalCase = sqliteTable("legal_case", {
+  id: text("id").primaryKey(),
+  electionId: text("election_id").notNull().references(() => election.id),
+  candidacyId: text("candidacy_id").references(() => candidacy.id),
+  partyId: text("party_id").references(() => party.id),
+  caseType: text("case_type", { enum: ["RRC", "AIRC", "AIJE", "AIME", "REPRESENTACAO", "PRESTACAO_CONTAS", "OUTRO"] }).notNull(),
+  caseNumber: text("case_number"),
+  courtName: text("court_name"),
+  filedAt: integer("filed_at", { mode: "timestamp" }),
+  decidedAt: integer("decided_at", { mode: "timestamp" }),
+  status: text("status", { enum: ["ATIVO", "JULGADO", "TRANSITADO", "ARQUIVADO"] }).notNull().default("ATIVO"),
+  outcome: text("outcome"),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_legal_election").on(t.electionId),
+  index("idx_legal_candidacy").on(t.candidacyId),
+]);
+
+// =========================================================
+// ANÁLISE DE CENÁRIOS ELEITORAIS
+// =========================================================
+
+export const scenarioAnalysis = sqliteTable("scenario_analysis", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  description: text("description"),
+  jurisdictionId: text("jurisdiction_id").notNull().references(() => jurisdiction.id),
+  officeId: text("office_id").notNull().references(() => office.id),
+  electionCycleId: text("election_cycle_id").references(() => electionCycle.id),
+
+  // Dados do eleitorado
+  totalElectorate: integer("total_electorate"),           // Total de eleitores aptos
+  estimatedTurnout: real("estimated_turnout"),            // % estimado de comparecimento
+  estimatedAbstention: real("estimated_abstention"),      // % estimado de abstenção
+  estimatedNullBlank: real("estimated_null_blank"),       // % estimado de votos nulos/brancos
+  estimatedValidVotes: real("estimated_valid_votes"),     // % estimado de votos válidos sobre comparecentes
+
+  // Perfil demográfico do eleitorado
+  pctMale: real("pct_male"),                             // % votos masculinos
+  pctFemale: real("pct_female"),                         // % votos femininos
+  pctYouth: real("pct_youth"),                           // % jovens até 29 anos
+  pctElderly: real("pct_elderly"),                       // % 60+
+
+  // Espectro ideológico estimado do eleitorado
+  pctFarLeft: real("pct_far_left"),                      // Extrema esquerda
+  pctLeft: real("pct_left"),                             // Esquerda
+  pctCenterLeft: real("pct_center_left"),                // Centro-esquerda
+  pctCenter: real("pct_center"),                         // Centro
+  pctCenterRight: real("pct_center_right"),              // Centro-direita
+  pctRight: real("pct_right"),                           // Direita
+  pctFarRight: real("pct_far_right"),                    // Extrema direita
+
+  // Perfil de voto ideológico
+  pctIdeologicalVote: real("pct_ideological_vote"),      // % voto puramente ideológico
+  pctCandidateVote: real("pct_candidate_vote"),          // % voto no candidato (não no partido)
+  pctPartyVote: real("pct_party_vote"),                  // % voto na legenda
+
+  // Resultado da análise IA
+  aiAnalysis: text("ai_analysis"),                       // Texto completo da análise IA (Markdown)
+  aiGeneratedAt: integer("ai_generated_at", { mode: "timestamp" }),
+
+  status: text("status", { enum: ["RASCUNHO", "ATIVO", "ARQUIVADO"] }).notNull().default("RASCUNHO"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  createdByUserId: text("created_by_user_id").references(() => user.id),
+}, (t) => [
+  index("idx_scenario_analysis_jurisdiction").on(t.jurisdictionId),
+  index("idx_scenario_analysis_office").on(t.officeId),
+  index("idx_scenario_analysis_status").on(t.status),
+]);
+
+export const scenarioAnalysisCandidate = sqliteTable("scenario_analysis_candidate", {
+  id: text("id").primaryKey(),
+  scenarioAnalysisId: text("scenario_analysis_id").notNull().references(() => scenarioAnalysis.id, { onDelete: "cascade" }),
+  personId: text("person_id").references(() => person.id),
+  partyId: text("party_id").references(() => party.id),
+  candidateName: text("candidate_name").notNull(),
+  partyAcronym: text("party_acronym"),
+  partyColorHex: text("party_color_hex").default("#4ade80"),
+
+  // Votos base da pesquisa (intenção atual)
+  baseVotingIntention: real("base_voting_intention"),     // % intenção de voto
+  baseApproval: real("base_approval"),                    // % aprovação
+  baseRejection: real("base_rejection"),                  // % rejeição
+
+  // Perfil do eleitor (quem vota nesse candidato)
+  voterPctMale: real("voter_pct_male"),
+  voterPctFemale: real("voter_pct_female"),
+  voterPctYouth: real("voter_pct_youth"),                 // até 29 anos
+  voterPctElderly: real("voter_pct_elderly"),             // 60+
+
+  // Espectro ideológico do eleitorado do candidato
+  voterPctFarLeft: real("voter_pct_far_left"),
+  voterPctLeft: real("voter_pct_left"),
+  voterPctCenterLeft: real("voter_pct_center_left"),
+  voterPctCenter: real("voter_pct_center"),
+  voterPctCenterRight: real("voter_pct_center_right"),
+  voterPctRight: real("voter_pct_right"),
+  voterPctFarRight: real("voter_pct_far_right"),
+
+  // Estimativas projetadas (calculadas pelo sistema)
+  projectedVotes: integer("projected_votes"),             // Votos absolutos projetados
+  projectedPct: real("projected_pct"),                   // % sobre votos válidos projetado
+  viabilityScore: real("viability_score"),               // 0-100 score de viabilidade
+
+  orderIndex: integer("order_index").notNull().default(0),
+  notes: text("notes"),
+}, (t) => [
+  index("idx_sa_candidate_scenario").on(t.scenarioAnalysisId),
+]);
+
+// =========================================================
+// CALENDÁRIO ELEITORAL
+// =========================================================
+
+export const electoralCalendar = sqliteTable("electoral_calendar", {
+  id: text("id").primaryKey(),
+  electionCycleId: text("election_cycle_id").notNull().references(() => electionCycle.id),
+  eventDate: text("event_date").notNull(),
+  title: text("title").notNull(),
+  description: text("description"),
+  category: text("category", { enum: ["CADASTRO", "FILIACAO", "CONVENCAO", "REGISTRO", "CAMPANHA", "VOTACAO", "APURACAO", "CONTAS", "DIPLOMACAO"] }).notNull(),
+  isDeadline: integer("is_deadline", { mode: "boolean" }).default(false),
+  legalBasis: text("legal_basis"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_calendar_cycle").on(t.electionCycleId),
+  index("idx_calendar_date").on(t.eventDate),
+]);
+
+// =========================================================
+// FAKE NEWS — MONITORAMENTO E ALERTAS
+// =========================================================
+
+export const fakeNews = sqliteTable("fake_news", {
+  id: text("id").primaryKey(),
+
+  // Identificação
+  title: text("title").notNull(),
+  content: text("content").notNull(),
+  summary: text("summary"),
+
+  // Origem / Plataforma
+  platform: text("platform", {
+    enum: ["INSTAGRAM","FACEBOOK","TELEGRAM","WHATSAPP","X_TWITTER","KWAI","YOUTUBE",
+           "LINKEDIN","BLUESKY","BLOG","RADIO","TV","JORNAL","OUTRO"]
+  }).notNull(),
+  sourceUrl: text("source_url"),
+  sourceName: text("source_name"),
+  sourceAuthor: text("source_author"),
+  sourceProfileUrl: text("source_profile_url"),
+
+  // Classificação
+  category: text("category", {
+    enum: ["DESINFORMACAO","MANIPULACAO","SATIRA_MAL_ROTULADA","CONTEUDO_FALSO",
+           "CONTEUDO_ENGANOSO","CONTEXTO_ERRADO","IMPERSONACAO","PROPAGANDA","OUTRO"]
+  }).notNull().default("DESINFORMACAO"),
+  severity: text("severity", {
+    enum: ["BAIXA","MEDIA","ALTA","CRITICA"]
+  }).notNull().default("MEDIA"),
+  status: text("status", {
+    enum: ["MONITORANDO","VERIFICADO_FALSO","VERIFICADO_ENGANOSO","VERIFICADO_VERDADEIRO",
+           "VERIFICADO_SATIRA","REMOVIDO","ESCALADO","ARQUIVADO"]
+  }).notNull().default("MONITORANDO"),
+
+  // Fact-checking
+  factCheckUrl: text("fact_check_url"),
+  factCheckOrg: text("fact_check_org"),
+  factCheckSummary: text("fact_check_summary"),
+  debunkText: text("debunk_text"),
+
+  // Métricas de alcance
+  reach: integer("reach").default(0),           // Alcance estimado (pessoas que viram)
+  engagement: integer("engagement").default(0),  // Total de interações
+  views: integer("views").default(0),            // Visualizações
+  shares: integer("shares").default(0),          // Compartilhamentos
+  likes: integer("likes").default(0),            // Curtidas / reações
+  comments: integer("comments").default(0),      // Comentários
+  viralityIndex: real("virality_index").default(0), // 0-100 calculado
+
+  // Temporal
+  detectedAt: integer("detected_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  publishedAt: integer("published_at", { mode: "timestamp" }),
+  firstSeenAt: integer("first_seen_at", { mode: "timestamp" }),
+  lastUpdatedMetricsAt: integer("last_updated_metrics_at", { mode: "timestamp" }),
+
+  // Geolocalização
+  jurisdictionId: text("jurisdiction_id").references(() => jurisdiction.id),
+
+  // Análise IA
+  aiAnalysis: text("ai_analysis"),
+  aiGeneratedAt: integer("ai_generated_at", { mode: "timestamp" }),
+  aiRiskScore: real("ai_risk_score"), // 0-100
+
+  // Metadados
+  tags: text("tags"),   // JSON array de tags
+  notes: text("notes"),
+  reportedByUserId: text("reported_by_user_id").references(() => user.id),
+  assignedToUserId: text("assigned_to_user_id").references(() => user.id),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_fn_platform").on(t.platform),
+  index("idx_fn_status").on(t.status),
+  index("idx_fn_severity").on(t.severity),
+  index("idx_fn_detected").on(t.detectedAt),
+  index("idx_fn_virality").on(t.viralityIndex),
+]);
+
+// Mídia anexada à fake news
+export const fakeNewsMedia = sqliteTable("fake_news_media", {
+  id: text("id").primaryKey(),
+  fakeNewsId: text("fake_news_id").notNull().references(() => fakeNews.id, { onDelete: "cascade" }),
+  mediaType: text("media_type", { enum: ["IMAGE","VIDEO","AUDIO","DOCUMENT","SCREENSHOT","OTHER"] }).notNull(),
+  url: text("url").notNull(),
+  thumbnailUrl: text("thumbnail_url"),
+  caption: text("caption"),
+  duration: integer("duration"),        // em segundos (para audio/video)
+  fileSizeKb: integer("file_size_kb"),
+  mimeType: text("mime_type"),
+  isOriginal: integer("is_original", { mode: "boolean" }).default(true), // original ou cópia
+  orderIndex: integer("order_index").default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_fn_media_fk").on(t.fakeNewsId),
+]);
+
+// Entidades citadas / mencionadas no conteúdo
+export const fakeNewsEntity = sqliteTable("fake_news_entity", {
+  id: text("id").primaryKey(),
+  fakeNewsId: text("fake_news_id").notNull().references(() => fakeNews.id, { onDelete: "cascade" }),
+  entityType: text("entity_type", {
+    enum: ["PESSOA","EMPRESA","ORGANIZACAO","PARTIDO","CANDIDATO","LUGAR","MARCA",
+           "INSTITUICAO","EVENTO","OUTRO"]
+  }).notNull(),
+  entityName: text("entity_name").notNull(),
+  entityDescription: text("entity_description"),
+  personId: text("person_id").references(() => person.id),   // vínculo com pessoa cadastrada
+  partyId: text("party_id").references(() => party.id),      // vínculo com partido cadastrado
+  role: text("role", {
+    enum: ["ALVO","MENCIONADO","AUTOR_ATRIBUIDO","CITADO","IMPERSONADO","OUTRO"]
+  }).notNull().default("MENCIONADO"),
+  sentiment: text("sentiment", {
+    enum: ["POSITIVO","NEUTRO","NEGATIVO","DIFAMATORIO"]
+  }).default("NEUTRO"),
+  excerptText: text("excerpt_text"),   // trecho do conteúdo que cita a entidade
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_fn_entity_fk").on(t.fakeNewsId),
+  index("idx_fn_entity_type").on(t.entityType),
+]);
+
+// Candidatos vinculados à publicação
+export const fakeNewsCandidate = sqliteTable("fake_news_candidate", {
+  id: text("id").primaryKey(),
+  fakeNewsId: text("fake_news_id").notNull().references(() => fakeNews.id, { onDelete: "cascade" }),
+  candidacyId: text("candidacy_id").references(() => candidacy.id),
+  personId: text("person_id").references(() => person.id),
+  candidateName: text("candidate_name").notNull(),
+  partyAcronym: text("party_acronym"),
+  partyColorHex: text("party_color_hex"),
+  role: text("role", {
+    enum: ["PUBLICOU","COMPARTILHOU","PATROCINOU","FINANCIOU","FOI_ALVO","DESMENTIU","OUTRO"]
+  }).notNull().default("PUBLICOU"),
+  evidenceUrl: text("evidence_url"),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_fn_candidate_fk").on(t.fakeNewsId),
+]);
+
+// Histórico de status / auditoria da fake news
+export const fakeNewsStatusHistory = sqliteTable("fake_news_status_history", {
+  id: text("id").primaryKey(),
+  fakeNewsId: text("fake_news_id").notNull().references(() => fakeNews.id, { onDelete: "cascade" }),
+  fromStatus: text("from_status"),
+  toStatus: text("to_status").notNull(),
+  changedByUserId: text("changed_by_user_id").references(() => user.id),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_fn_history_fk").on(t.fakeNewsId),
+]);
