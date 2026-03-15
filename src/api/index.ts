@@ -14,16 +14,61 @@ type Variables = { user: schema.User | null; session: schema.Session | null };
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>().basePath("api");
 
-app.use(cors({ origin: "*", credentials: true }));
+app.use(cors({
+  origin: (origin) => origin || "http://localhost:7135",
+  credentials: true,
+  allowHeaders: ["Content-Type", "Authorization"],
+  allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+}));
 app.use("*", authMiddleware);
 
 // =========================================================
 // AUTH ROUTES
 // =========================================================
 
-app.on(["GET", "POST"], "/auth/**", async (c) => {
+// Better Auth direct API approach (avoids path rewrite issues with better-call router)
+app.post("/auth/sign-in/email", async (c) => {
   const auth = createAuth(c.env, new URL(c.req.url).origin);
-  return auth.handler(c.req.raw);
+  const body = await c.req.json();
+  try {
+    const result = await auth.api.signInEmail({ body, headers: c.req.raw.headers, returnHeaders: true }) as unknown as { response: unknown; headers: Headers };
+    const r = new Response(JSON.stringify(result.response), { headers: { "content-type": "application/json" } });
+    const sc = result.headers?.get("set-cookie");
+    if (sc) r.headers.set("set-cookie", sc);
+    return r;
+  } catch (e: any) {
+    return c.json({ message: e?.message ?? "Auth error" }, 400);
+  }
+});
+app.post("/auth/sign-up/email", async (c) => {
+  const auth = createAuth(c.env, new URL(c.req.url).origin);
+  const body = await c.req.json();
+  try {
+    const result = await auth.api.signUpEmail({ body, headers: c.req.raw.headers, returnHeaders: true }) as unknown as { response: unknown; headers: Headers };
+    const r = new Response(JSON.stringify(result.response), { headers: { "content-type": "application/json" } });
+    const sc = result.headers?.get("set-cookie");
+    if (sc) r.headers.set("set-cookie", sc);
+    return r;
+  } catch (e: any) {
+    return c.json({ message: e?.message ?? "Auth error" }, 400);
+  }
+});
+app.get("/auth/get-session", async (c) => {
+  const auth = createAuth(c.env, new URL(c.req.url).origin);
+  const result = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
+  return c.json(result);
+});
+app.post("/auth/sign-out", async (c) => {
+  const auth = createAuth(c.env, new URL(c.req.url).origin);
+  try {
+    const result = await auth.api.signOut({ headers: c.req.raw.headers, returnHeaders: true }) as unknown as { response: unknown; headers: Headers };
+    const r = new Response(JSON.stringify(result.response), { headers: { "content-type": "application/json" } });
+    const sc = result.headers?.get("set-cookie");
+    if (sc) r.headers.set("set-cookie", sc);
+    return r;
+  } catch (e: any) {
+    return c.json({ success: false, message: e?.message }, 400);
+  }
 });
 
 // =========================================================
@@ -1507,13 +1552,14 @@ app.get("/fake-news/:id", authenticatedOnly, async (c) => {
   const db = drizzle(c.env.DB, { schema });
   const [item] = await db.select().from(schema.fakeNews).where(eq(schema.fakeNews.id, c.req.param("id")));
   if (!item) return c.json({ error: "Não encontrado" }, 404);
-  const [media, entities, candidates, history] = await Promise.all([
+  const [media, entities, candidates, history, producerArr] = await Promise.all([
     db.select().from(schema.fakeNewsMedia).where(eq(schema.fakeNewsMedia.fakeNewsId, c.req.param("id"))).orderBy(schema.fakeNewsMedia.orderIndex),
     db.select().from(schema.fakeNewsEntity).where(eq(schema.fakeNewsEntity.fakeNewsId, c.req.param("id"))),
     db.select().from(schema.fakeNewsCandidate).where(eq(schema.fakeNewsCandidate.fakeNewsId, c.req.param("id"))),
     db.select().from(schema.fakeNewsStatusHistory).where(eq(schema.fakeNewsStatusHistory.fakeNewsId, c.req.param("id"))).orderBy(desc(schema.fakeNewsStatusHistory.createdAt)),
+    db.select().from(schema.fakeNewsProducer).where(eq(schema.fakeNewsProducer.fakeNewsId, c.req.param("id"))),
   ]);
-  return c.json({ ...item, media, entities, candidates, history });
+  return c.json({ ...item, media, entities, candidates, history, producer: producerArr[0] ?? null });
 });
 
 // ── CREATE ────────────────────────────────────────────────
@@ -1758,6 +1804,216 @@ app.post("/fake-news/:id/save-ai", authenticatedOnly, rolesRequired("SUPERADMIN"
   const { aiAnalysis, aiRiskScore } = await c.req.json();
   await db.update(schema.fakeNews).set({ aiAnalysis, aiRiskScore, aiGeneratedAt: new Date(), updatedAt: new Date() }).where(eq(schema.fakeNews.id, c.req.param("id")));
   return c.json({ success: true });
+});
+
+// ── PRODUTOR DO CONTEÚDO (identificação) ─────────────────
+
+app.get("/fake-news/:id/producer", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const [producer] = await db
+    .select()
+    .from(schema.fakeNewsProducer)
+    .where(eq(schema.fakeNewsProducer.fakeNewsId, c.req.param("id")));
+  return c.json(producer ?? null);
+});
+
+app.post("/fake-news/:id/producer", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const body = await c.req.json();
+  const fakeNewsId = c.req.param("id");
+
+  // Upsert — só existe 1 produtor por fake news
+  const [existing] = await db
+    .select({ id: schema.fakeNewsProducer.id })
+    .from(schema.fakeNewsProducer)
+    .where(eq(schema.fakeNewsProducer.fakeNewsId, fakeNewsId));
+
+  if (existing) {
+    await db.update(schema.fakeNewsProducer)
+      .set({ ...body, updatedAt: new Date() })
+      .where(eq(schema.fakeNewsProducer.id, existing.id));
+    await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "fake_news_producer", entityId: existing.id, severity: "WARNING" });
+    return c.json({ id: existing.id, updated: true });
+  }
+
+  const id = nanoid();
+  await db.insert(schema.fakeNewsProducer).values({ id, fakeNewsId, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "fake_news_producer", entityId: id, severity: "WARNING" });
+  return c.json({ id, updated: false }, 201);
+});
+
+app.delete("/fake-news/:id/producer", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.fakeNewsProducer).where(eq(schema.fakeNewsProducer.fakeNewsId, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "fake_news_producer", entityId: c.req.param("id"), severity: "CRITICAL" });
+  return c.json({ success: true });
+});
+
+// GET single fake-news now also returns producer
+// (already handled via /fake-news/:id returning all sub-relations)
+
+// =========================================================
+// CONFIGURAÇÕES — AI PROVIDER KEYS (por usuário)
+// =========================================================
+
+// Máscara: mantém prefixo (até 6 chars) e 4 chars finais, resto com *
+function maskApiKey(key: string): string {
+  if (!key || key.length < 8) return "****";
+  const prefix = key.slice(0, Math.min(6, Math.floor(key.length * 0.2)));
+  const suffix = key.slice(-4);
+  const hidden = "*".repeat(Math.max(4, key.length - prefix.length - 4));
+  return `${prefix}${hidden}${suffix}`;
+}
+
+// Listar chaves do usuário logado (nunca retorna a chave real)
+app.get("/settings/ai-keys", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const keys = await db
+    .select({
+      id: schema.userAiProviderKey.id,
+      provider: schema.userAiProviderKey.provider,
+      apiKeyMasked: schema.userAiProviderKey.apiKeyMasked,
+      label: schema.userAiProviderKey.label,
+      isActive: schema.userAiProviderKey.isActive,
+      lastTestedAt: schema.userAiProviderKey.lastTestedAt,
+      lastTestStatus: schema.userAiProviderKey.lastTestStatus,
+      lastTestMessage: schema.userAiProviderKey.lastTestMessage,
+      createdAt: schema.userAiProviderKey.createdAt,
+      updatedAt: schema.userAiProviderKey.updatedAt,
+    })
+    .from(schema.userAiProviderKey)
+    .where(eq(schema.userAiProviderKey.userId, u.id))
+    .orderBy(schema.userAiProviderKey.provider);
+  return c.json(keys);
+});
+
+// Criar / atualizar chave (upsert por provider)
+app.post("/settings/ai-keys", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const { provider, apiKey, label } = await c.req.json();
+  if (!provider || !apiKey) return c.json({ error: "provider e apiKey são obrigatórios" }, 400);
+
+  const masked = maskApiKey(apiKey);
+  const id = nanoid();
+
+  // Verificar se já existe para este provider+user → update
+  const existing = await db
+    .select({ id: schema.userAiProviderKey.id })
+    .from(schema.userAiProviderKey)
+    .where(and(
+      eq(schema.userAiProviderKey.userId, u.id),
+      eq(schema.userAiProviderKey.provider, provider),
+    ));
+
+  if (existing.length > 0) {
+    await db.update(schema.userAiProviderKey)
+      .set({ apiKey, apiKeyMasked: masked, label, isActive: true, updatedAt: new Date(), lastTestStatus: "NAO_TESTADO" })
+      .where(eq(schema.userAiProviderKey.id, existing[0].id));
+    await logAction(db, { userId: u.id, userEmail: u.email, action: "UPDATE", entity: "ai_provider_key", entityId: existing[0].id, details: `Provider: ${provider}`, severity: "INFO" });
+    return c.json({ id: existing[0].id, updated: true });
+  }
+
+  await db.insert(schema.userAiProviderKey).values({
+    id, userId: u.id, provider, apiKey, apiKeyMasked: masked, label,
+    isActive: true, lastTestStatus: "NAO_TESTADO",
+    createdAt: new Date(), updatedAt: new Date(),
+  });
+  await logAction(db, { userId: u.id, userEmail: u.email, action: "CREATE", entity: "ai_provider_key", entityId: id, details: `Provider: ${provider}`, severity: "INFO" });
+  return c.json({ id, updated: false }, 201);
+});
+
+// Toggle ativo/inativo
+app.put("/settings/ai-keys/:id/toggle", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const [key] = await db.select().from(schema.userAiProviderKey)
+    .where(and(eq(schema.userAiProviderKey.id, c.req.param("id")), eq(schema.userAiProviderKey.userId, u.id)));
+  if (!key) return c.json({ error: "Não encontrado" }, 404);
+  await db.update(schema.userAiProviderKey)
+    .set({ isActive: !key.isActive, updatedAt: new Date() })
+    .where(eq(schema.userAiProviderKey.id, c.req.param("id")));
+  return c.json({ isActive: !key.isActive });
+});
+
+// Excluir chave
+app.delete("/settings/ai-keys/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const [key] = await db.select({ id: schema.userAiProviderKey.id, provider: schema.userAiProviderKey.provider })
+    .from(schema.userAiProviderKey)
+    .where(and(eq(schema.userAiProviderKey.id, c.req.param("id")), eq(schema.userAiProviderKey.userId, u.id)));
+  if (!key) return c.json({ error: "Não encontrado" }, 404);
+  await db.delete(schema.userAiProviderKey).where(eq(schema.userAiProviderKey.id, c.req.param("id")));
+  await logAction(db, { userId: u.id, userEmail: u.email, action: "DELETE", entity: "ai_provider_key", entityId: key.id, details: `Provider: ${key.provider}`, severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// Testar conectividade da chave (faz uma chamada mínima ao provedor)
+app.post("/settings/ai-keys/:id/test", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const [keyRow] = await db.select()
+    .from(schema.userAiProviderKey)
+    .where(and(eq(schema.userAiProviderKey.id, c.req.param("id")), eq(schema.userAiProviderKey.userId, u.id)));
+  if (!keyRow) return c.json({ error: "Não encontrado" }, 404);
+
+  const { provider, apiKey } = keyRow;
+  let status: "OK" | "ERRO" = "ERRO";
+  let message = "";
+
+  try {
+    // Definir endpoint e modelo de teste por provedor
+    const providerConfig: Record<string, { url: string; model: string; authHeader: string }> = {
+      OPENAI:      { url: "https://api.openai.com/v1/chat/completions",         model: "gpt-4o-mini",             authHeader: `Bearer ${apiKey}` },
+      CLAUDE:      { url: "https://api.anthropic.com/v1/messages",              model: "claude-haiku-4-5",         authHeader: apiKey },
+      GEMINI:      { url: `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`, model: "", authHeader: "" },
+      OPENROUTER:  { url: "https://openrouter.ai/api/v1/chat/completions",      model: "mistralai/mistral-7b-instruct", authHeader: `Bearer ${apiKey}` },
+      MODELROUTER: { url: "https://api.modelrouter.ai/v1/chat/completions",     model: "auto",                    authHeader: `Bearer ${apiKey}` },
+      HIGGSFIELD:  { url: "https://api.higgsfield.ai/v1/chat/completions",      model: "default",                 authHeader: `Bearer ${apiKey}` },
+    };
+    const cfg = providerConfig[provider];
+    if (!cfg) throw new Error(`Provedor ${provider} não suportado para teste direto`);
+
+    // Payload de teste mínimo
+    let body: string;
+    let headers: Record<string, string> = { "Content-Type": "application/json" };
+
+    if (provider === "CLAUDE") {
+      headers = { ...headers, "x-api-key": apiKey, "anthropic-version": "2023-06-01" };
+      body = JSON.stringify({ model: cfg.model, max_tokens: 5, messages: [{ role: "user", content: "hi" }] });
+    } else if (provider === "GEMINI") {
+      body = JSON.stringify({ contents: [{ parts: [{ text: "hi" }] }], generationConfig: { maxOutputTokens: 5 } });
+    } else {
+      headers = { ...headers, Authorization: cfg.authHeader };
+      body = JSON.stringify({ model: cfg.model, max_tokens: 5, messages: [{ role: "user", content: "hi" }] });
+    }
+
+    const res = await fetch(cfg.url, { method: "POST", headers, body, signal: AbortSignal.timeout(8000) });
+    if (res.ok || res.status === 400) {
+      // 400 can mean the key is valid but the model/params are wrong — still "connected"
+      status = "OK";
+      message = `Conectado com sucesso (HTTP ${res.status})`;
+    } else if (res.status === 401 || res.status === 403) {
+      status = "ERRO";
+      message = "Chave inválida ou sem permissão (401/403)";
+    } else {
+      status = "ERRO";
+      message = `Resposta inesperada: HTTP ${res.status}`;
+    }
+  } catch (e: any) {
+    status = "ERRO";
+    message = e?.message?.slice(0, 120) ?? "Erro de conexão";
+  }
+
+  await db.update(schema.userAiProviderKey)
+    .set({ lastTestedAt: new Date(), lastTestStatus: status, lastTestMessage: message, updatedAt: new Date() })
+    .where(eq(schema.userAiProviderKey.id, c.req.param("id")));
+
+  return c.json({ status, message });
 });
 
 // =========================================================

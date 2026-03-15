@@ -725,7 +725,104 @@ export const fakeNewsCandidate = sqliteTable("fake_news_candidate", {
   index("idx_fn_candidate_fk").on(t.fakeNewsId),
 ]);
 
-// Histórico de status / auditoria da fake news
+// Identificação e localização do produtor do conteúdo
+export const fakeNewsProducer = sqliteTable("fake_news_producer", {
+  id: text("id").primaryKey(),
+  fakeNewsId: text("fake_news_id").notNull().references(() => fakeNews.id, { onDelete: "cascade" }),
+
+  // ── Identificação pessoal ────────────────────────────────
+  fullName: text("full_name"),
+  socialName: text("social_name"),
+  cpf: text("cpf"),                         // somente dígitos
+  rg: text("rg"),
+  birthDate: text("birth_date"),
+  sex: text("sex", { enum: ["M","F","OUTRO","NAO_INFORMADO"] }),
+  occupation: text("occupation"),
+
+  // ── Documentação eleitoral ───────────────────────────────
+  voterTitle: text("voter_title"),           // Número do título de eleitor
+  voterSection: text("voter_section"),       // Seção
+  voterZone: text("voter_zone"),             // Zona
+  voterMunicipality: text("voter_municipality"),
+  voterState: text("voter_state"),
+
+  // ── Contato ──────────────────────────────────────────────
+  email: text("email"),
+  phone: text("phone"),
+  alternatePhone: text("alternate_phone"),
+
+  // ── Endereço ─────────────────────────────────────────────
+  addressStreet: text("address_street"),
+  addressNumber: text("address_number"),
+  addressComplement: text("address_complement"),
+  addressNeighborhood: text("address_neighborhood"),
+  addressCity: text("address_city"),
+  addressState: text("address_state"),       // UF
+  addressZipCode: text("address_zip_code"),  // CEP
+  addressCountry: text("address_country").default("Brasil"),
+
+  // ── Geolocalização ───────────────────────────────────────
+  geoLat: real("geo_lat"),
+  geoLng: real("geo_lng"),
+  geoAccuracyMeters: real("geo_accuracy_meters"),
+  geoCity: text("geo_city"),
+  geoState: text("geo_state"),
+  geoCountry: text("geo_country"),
+  geoSource: text("geo_source", {
+    enum: ["IP","PERFIL","DECLARADO","INVESTIGACAO","OUTRO"],
+  }).default("INVESTIGACAO"),
+
+  // ── Rede / Digital ───────────────────────────────────────
+  ipAddress: text("ip_address"),
+  ipAddressAlt: text("ip_address_alt"),      // IPs alternativos detectados
+  ipProvider: text("ip_provider"),           // ISP / operadora
+  ipCity: text("ip_city"),
+  ipState: text("ip_state"),
+  ipCountry: text("ip_country"),
+  ipIsVpn: integer("ip_is_vpn", { mode: "boolean" }).default(false),
+  ipIsProxy: integer("ip_is_proxy", { mode: "boolean" }).default(false),
+  ipIsTor: integer("ip_is_tor", { mode: "boolean" }).default(false),
+  deviceFingerprint: text("device_fingerprint"),
+  deviceType: text("device_type"),           // mobile, desktop, tablet
+  userAgent: text("user_agent"),
+
+  // ── Identidade digital ───────────────────────────────────
+  platformUsername: text("platform_username"),
+  platformUserId: text("platform_user_id"),
+  platformProfileUrl: text("platform_profile_url"),
+  platformAccountCreatedAt: text("platform_account_created_at"),
+  platformFollowers: integer("platform_followers"),
+  platformVerified: integer("platform_verified", { mode: "boolean" }).default(false),
+  platformBio: text("platform_bio"),
+  platformIsBot: integer("platform_is_bot", { mode: "boolean" }).default(false),
+  platformIsSuspended: integer("platform_is_suspended", { mode: "boolean" }).default(false),
+  platformSuspectedCoordination: integer("platform_suspected_coordination", { mode: "boolean" }).default(false),
+
+  // ── Status da identificação ──────────────────────────────
+  identificationStatus: text("identification_status", {
+    enum: ["NAO_IDENTIFICADO","PARCIALMENTE_IDENTIFICADO","IDENTIFICADO","CONFIRMADO","INDICIADO"],
+  }).notNull().default("NAO_IDENTIFICADO"),
+  confidenceLevel: text("confidence_level", {
+    enum: ["BAIXA","MEDIA","ALTA","CONFIRMADA"],
+  }).default("BAIXA"),
+  identificationSource: text("identification_source"), // como foi identificado
+  legalStatus: text("legal_status", {
+    enum: ["SEM_ACAO","NOTIFICADO","REPRESENTACAO_TSE","ACAO_JUDICIAL","INDICIADO","CONDENADO"],
+  }).default("SEM_ACAO"),
+
+  // ── Vínculos políticos ───────────────────────────────────
+  politicalAffiliation: text("political_affiliation"),  // filiação/simpatia declarada
+  linkedCandidateId: text("linked_candidate_id"),        // candidato que pode ter contratado
+  linkedPartyId: text("linked_party_id"),
+
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_fn_producer_fk").on(t.fakeNewsId),
+  index("idx_fn_producer_status").on(t.identificationStatus),
+  index("idx_fn_producer_ip").on(t.ipAddress),
+]);
 export const fakeNewsStatusHistory = sqliteTable("fake_news_status_history", {
   id: text("id").primaryKey(),
   fakeNewsId: text("fake_news_id").notNull().references(() => fakeNews.id, { onDelete: "cascade" }),
@@ -736,4 +833,28 @@ export const fakeNewsStatusHistory = sqliteTable("fake_news_status_history", {
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
 }, (t) => [
   index("idx_fn_history_fk").on(t.fakeNewsId),
+]);
+
+// =========================================================
+// CONFIGURAÇÕES DE PROVEDORES DE IA POR USUÁRIO
+// =========================================================
+
+export const userAiProviderKey = sqliteTable("user_ai_provider_key", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+  provider: text("provider", {
+    enum: ["GEMINI", "CLAUDE", "OPENAI", "OPENROUTER", "MODELROUTER", "HIGGSFIELD"],
+  }).notNull(),
+  apiKey: text("api_key").notNull(),           // armazenada com ofuscação parcial para display
+  apiKeyMasked: text("api_key_masked"),         // versão mascarada para exibição (sk-...xxxx)
+  label: text("label"),                         // apelido opcional ex: "minha chave gpt"
+  isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
+  lastTestedAt: integer("last_tested_at", { mode: "timestamp" }),
+  lastTestStatus: text("last_test_status", { enum: ["OK", "ERRO", "NAO_TESTADO"] }).default("NAO_TESTADO"),
+  lastTestMessage: text("last_test_message"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_ai_key_user").on(t.userId),
+  index("idx_ai_key_provider").on(t.provider),
 ]);

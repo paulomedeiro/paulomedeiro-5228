@@ -10,8 +10,6 @@ const getBaseURL = (request: Request) => {
 };
 
 export const authMiddleware = createMiddleware(async (c, next) => {
-  // Skip auth middleware for auth routes
-  if (c.req.path.startsWith("/api/auth/") || c.req.path.includes("/auth/")) return next();
   const auth = createAuth(c.env, getBaseURL(c.req.raw));
   const sessionData = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
   if (!sessionData) {

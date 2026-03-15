@@ -42,7 +42,82 @@ interface FakeNews {
   entities?: FNEntity[];
   candidates?: FNCandidate[];
   history?: FNHistory[];
+  producer?: FNProducer | null;
   tags?: string;
+}
+
+interface FNProducer {
+  id: string;
+  fakeNewsId: string;
+  // Identificação pessoal
+  fullName?: string;
+  socialName?: string;
+  cpf?: string;
+  rg?: string;
+  birthDate?: string;
+  sex?: string;
+  occupation?: string;
+  // Documentação eleitoral
+  voterTitle?: string;
+  voterSection?: string;
+  voterZone?: string;
+  voterMunicipality?: string;
+  voterState?: string;
+  // Contato
+  email?: string;
+  phone?: string;
+  alternatePhone?: string;
+  // Endereço
+  addressStreet?: string;
+  addressNumber?: string;
+  addressComplement?: string;
+  addressNeighborhood?: string;
+  addressCity?: string;
+  addressState?: string;
+  addressZipCode?: string;
+  addressCountry?: string;
+  // Geolocalização
+  geoLat?: number;
+  geoLng?: number;
+  geoAccuracyMeters?: number;
+  geoCity?: string;
+  geoState?: string;
+  geoCountry?: string;
+  geoSource?: string;
+  // Rede / Digital
+  ipAddress?: string;
+  ipAddressAlt?: string;
+  ipProvider?: string;
+  ipCity?: string;
+  ipState?: string;
+  ipCountry?: string;
+  ipIsVpn?: boolean;
+  ipIsProxy?: boolean;
+  ipIsTor?: boolean;
+  deviceFingerprint?: string;
+  deviceType?: string;
+  userAgent?: string;
+  // Identidade digital
+  platformUsername?: string;
+  platformUserId?: string;
+  platformProfileUrl?: string;
+  platformAccountCreatedAt?: string;
+  platformFollowers?: number;
+  platformVerified?: boolean;
+  platformBio?: string;
+  platformIsBot?: boolean;
+  platformIsSuspended?: boolean;
+  platformSuspectedCoordination?: boolean;
+  // Status
+  identificationStatus?: string;
+  confidenceLevel?: string;
+  identificationSource?: string;
+  legalStatus?: string;
+  // Vínculos políticos
+  politicalAffiliation?: string;
+  notes?: string;
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 interface FNMedia {
@@ -146,7 +221,7 @@ export default function FakeNews() {
   const [items, setItems] = useState<FakeNews[]>([]);
   const [stats, setStats] = useState<Stats|null>(null);
   const [selected, setSelected] = useState<FakeNews|null>(null);
-  const [tab, setTab] = useState<"overview"|"media"|"entidades"|"candidatos"|"ia"|"historico">("overview");
+  const [tab, setTab] = useState<"overview"|"identificacao"|"media"|"entidades"|"candidatos"|"ia"|"historico">("overview");
 
   // filtros
   const [fPlatform, setFPlatform] = useState("");
@@ -166,6 +241,9 @@ export default function FakeNews() {
   const [showEntityForm, setShowEntityForm] = useState(false);
   const [showCandForm, setShowCandForm] = useState(false);
   const [showMetricsForm, setShowMetricsForm] = useState(false);
+  const [showProducerForm, setShowProducerForm] = useState(false);
+  const [producerForm, setProducerForm] = useState<Partial<FNProducer>>({ identificationStatus: "NAO_IDENTIFICADO", confidenceLevel: "BAIXA", legalStatus: "SEM_ACAO", geoSource: "INVESTIGACAO" });
+  const [savingProducer, setSavingProducer] = useState(false);
   const [editingItem, setEditingItem] = useState<FakeNews|null>(null);
 
   const [form, setForm] = useState<Partial<FakeNews>>({ severity:"MEDIA", status:"MONITORANDO", category:"DESINFORMACAO", platform:"WHATSAPP" });
@@ -256,6 +334,31 @@ export default function FakeNews() {
     const { viralityIndex } = await res.json();
     setShowMetricsForm(false);
     fetchDetail(selected.id); fetchList();
+  };
+
+  const saveProducer = async () => {
+    if (!selected) return;
+    setSavingProducer(true);
+    await fetch(`/api/fake-news/${selected.id}/producer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(producerForm),
+    });
+    setSavingProducer(false);
+    setShowProducerForm(false);
+    fetchDetail(selected.id);
+  };
+
+  const deleteProducer = async () => {
+    if (!selected || !confirm("Remover todos os dados de identificação do produtor?")) return;
+    await fetch(`/api/fake-news/${selected.id}/producer`, { method: "DELETE" });
+    fetchDetail(selected.id);
+  };
+
+  const openProducerForm = () => {
+    const p = selected?.producer;
+    setProducerForm(p ? { ...p } : { identificationStatus: "NAO_IDENTIFICADO", confidenceLevel: "BAIXA", legalStatus: "SEM_ACAO", geoSource: "INVESTIGACAO" });
+    setShowProducerForm(true);
   };
 
   // ── AI analysis ────────────────────────────────────────────────────────────
@@ -589,13 +692,26 @@ ${aiText ? `<hr class="div"/>
 
             {/* Tabs */}
             <div className="flex gap-1 flex-shrink-0 flex-wrap">
-              {(["overview","media","entidades","candidatos","ia","historico"] as const).map(t => (
-                <button key={t} onClick={() => setTab(t)}
-                  className={`font-rajdhani text-[9px] font-bold tracking-widest uppercase px-3 py-1 border transition-all ${tab===t ? "border-red-600 bg-red-900/20 text-red-400" : "border-green-900/40 text-green-800 hover:text-green-600"}`}>
-                  {t==="overview"?"◉ VISÃO GERAL":t==="media"?`▶ MÍDIA (${selected.media?.length??0})`:t==="entidades"?`⬡ ENTIDADES (${selected.entities?.length??0})`:t==="candidatos"?`◎ CANDIDATOS (${selected.candidates?.length??0})`:t==="ia"?"◈ ANÁLISE IA":"▣ HISTÓRICO"}
-                  {t==="ia" && selected.aiGeneratedAt && <span className="ml-1 text-amber-500">●</span>}
-                </button>
-              ))}
+              {(["overview","identificacao","media","entidades","candidatos","ia","historico"] as const).map(t => {
+                const hasProducer = !!selected.producer;
+                const idStatus = selected.producer?.identificationStatus;
+                const idColor = idStatus === "CONFIRMADO" || idStatus === "INDICIADO" ? "#dc2626"
+                  : idStatus === "IDENTIFICADO" ? "#fbbf24"
+                  : idStatus === "PARCIALMENTE_IDENTIFICADO" ? "#f97316"
+                  : "#6b7280";
+                return (
+                  <button key={t} onClick={() => setTab(t)}
+                    className={`font-rajdhani text-[9px] font-bold tracking-widest uppercase px-3 py-1 border transition-all ${tab===t ? "border-red-600 bg-red-900/20 text-red-400" : "border-green-900/40 text-green-800 hover:text-green-600"}`}>
+                    {t==="overview" ? "◉ VISÃO GERAL"
+                      : t==="identificacao" ? <span className="flex items-center gap-1">◎ IDENTIFICAÇÃO {hasProducer && <span style={{ color: idColor }}>●</span>}</span>
+                      : t==="media" ? `▶ MÍDIA (${selected.media?.length??0})`
+                      : t==="entidades" ? `⬡ ENTIDADES (${selected.entities?.length??0})`
+                      : t==="candidatos" ? `◎ CANDIDATOS (${selected.candidates?.length??0})`
+                      : t==="ia" ? <span className="flex items-center gap-1">◈ ANÁLISE IA {selected.aiGeneratedAt && <span className="text-amber-500">●</span>}</span>
+                      : "▣ HISTÓRICO"}
+                  </button>
+                );
+              })}
             </div>
 
             {/* ── TAB: VISÃO GERAL ── */}
@@ -668,6 +784,39 @@ ${aiText ? `<hr class="div"/>
                       🔗 {selected.sourceUrl}
                     </a>
                   </div>
+                )}
+              </div>
+            )}
+
+            {/* ── TAB: IDENTIFICAÇÃO DO PRODUTOR ── */}
+            {tab==="identificacao" && (
+              <div className="flex-1 overflow-y-auto space-y-3">
+                {/* Header */}
+                <div className="mil-card p-3 flex items-center justify-between">
+                  <div>
+                    <h3 className="font-rajdhani font-bold text-sm text-red-400">◎ IDENTIFICAÇÃO DO PRODUTOR DO CONTEÚDO</h3>
+                    <p className="font-mono-mil text-[10px] text-green-700">
+                      Dados de identificação, localização e rastreamento digital — uso exclusivo investigativo
+                    </p>
+                  </div>
+                  <div className="flex gap-2">
+                    {selected.producer && (
+                      <button onClick={deleteProducer} className="font-mono-mil text-[9px] text-red-800 hover:text-red-400 border border-red-900/40 px-2 py-1">✕ LIMPAR</button>
+                    )}
+                    <button onClick={openProducerForm} className="mil-btn text-[9px] border-red-700 text-red-400 hover:bg-red-900/20">
+                      {selected.producer ? "✎ EDITAR" : "+ REGISTRAR"}
+                    </button>
+                  </div>
+                </div>
+
+                {!selected.producer ? (
+                  <div className="mil-card p-12 flex flex-col items-center gap-4">
+                    <span className="text-3xl text-red-900">◎</span>
+                    <p className="font-mono-mil text-xs text-green-800 text-center">NENHUMA INFORMAÇÃO DE IDENTIFICAÇÃO REGISTRADA</p>
+                    <button onClick={openProducerForm} className="mil-btn border-red-700 text-red-400 hover:bg-red-900/20">+ REGISTRAR IDENTIFICAÇÃO</button>
+                  </div>
+                ) : (
+                  <ProducerDetail producer={selected.producer} />
                 )}
               </div>
             )}
@@ -1131,6 +1280,397 @@ ${aiText ? `<hr class="div"/>
               <button onClick={() => setShowCandForm(false)} className="mil-btn flex-1 border-red-700 text-red-400">CANCELAR</button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* ── MODAL: PRODUTOR ── */}
+      {showProducerForm && (
+        <div className="fixed inset-0 bg-black/90 flex items-center justify-center z-50 p-4">
+          <div className="mil-card p-5 w-full max-w-4xl angled-card max-h-[92vh] flex flex-col">
+            <div className="flex items-center justify-between mb-4 flex-shrink-0">
+              <div>
+                <h2 className="font-rajdhani font-bold text-lg text-red-400">◎ IDENTIFICAÇÃO DO PRODUTOR</h2>
+                <p className="font-mono-mil text-[10px] text-green-700">Dados investigativos — acesso restrito</p>
+              </div>
+              <span className="rank-badge text-[8px] text-red-400 border-red-800">SIGILOSO</span>
+            </div>
+
+            <div className="overflow-y-auto flex-1 space-y-5">
+              {/* STATUS */}
+              <div className="border border-green-900/30 p-4">
+                <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">▣ STATUS DA IDENTIFICAÇÃO</div>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Status</label>
+                    <select className="mil-input w-full" value={producerForm.identificationStatus??""} onChange={e=>setProducerForm(f=>({...f,identificationStatus:e.target.value}))}>
+                      {["NAO_IDENTIFICADO","PARCIALMENTE_IDENTIFICADO","IDENTIFICADO","CONFIRMADO","INDICIADO"].map(s=><option key={s} value={s}>{s.replace(/_/g," ")}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Confiança</label>
+                    <select className="mil-input w-full" value={producerForm.confidenceLevel??""} onChange={e=>setProducerForm(f=>({...f,confidenceLevel:e.target.value}))}>
+                      {["BAIXA","MEDIA","ALTA","CONFIRMADA"].map(s=><option key={s} value={s}>{s}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-rajdhani text-[10px] text-green-700 tracking-widests uppercase mb-1">Status Legal</label>
+                    <select className="mil-input w-full" value={producerForm.legalStatus??""} onChange={e=>setProducerForm(f=>({...f,legalStatus:e.target.value}))}>
+                      {["SEM_ACAO","NOTIFICADO","REPRESENTACAO_TSE","ACAO_JUDICIAL","INDICIADO","CONDENADO"].map(s=><option key={s} value={s}>{s.replace(/_/g," ")}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-rajdhani text-[10px] text-green-700 tracking-widests uppercase mb-1">Fonte da ID</label>
+                    <input className="mil-input w-full" value={producerForm.identificationSource??""} onChange={e=>setProducerForm(f=>({...f,identificationSource:e.target.value}))} placeholder="OSINT, delegacia, TSE..." />
+                  </div>
+                </div>
+              </div>
+
+              {/* DADOS PESSOAIS */}
+              <div className="border border-green-900/30 p-4">
+                <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">◉ IDENTIFICAÇÃO PESSOAL</div>
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                  <div className="md:col-span-2"><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Nome Completo</label><input className="mil-input w-full" value={producerForm.fullName??""} onChange={e=>setProducerForm(f=>({...f,fullName:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Nome Social</label><input className="mil-input w-full" value={producerForm.socialName??""} onChange={e=>setProducerForm(f=>({...f,socialName:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">CPF</label><input className="mil-input w-full font-mono-mil" value={producerForm.cpf??""} onChange={e=>setProducerForm(f=>({...f,cpf:e.target.value}))} placeholder="00000000000" maxLength={11} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">RG</label><input className="mil-input w-full font-mono-mil" value={producerForm.rg??""} onChange={e=>setProducerForm(f=>({...f,rg:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Nascimento</label><input type="date" className="mil-input w-full" value={producerForm.birthDate??""} onChange={e=>setProducerForm(f=>({...f,birthDate:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Sexo</label><select className="mil-input w-full" value={producerForm.sex??""} onChange={e=>setProducerForm(f=>({...f,sex:e.target.value}))}><option value="">—</option>{["M","F","OUTRO","NAO_INFORMADO"].map(s=><option key={s} value={s}>{s}</option>)}</select></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Ocupação</label><input className="mil-input w-full" value={producerForm.occupation??""} onChange={e=>setProducerForm(f=>({...f,occupation:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Filiação Política</label><input className="mil-input w-full" value={producerForm.politicalAffiliation??""} onChange={e=>setProducerForm(f=>({...f,politicalAffiliation:e.target.value}))} placeholder="PT, PL, sem filiação..." /></div>
+                </div>
+                <div className="grid grid-cols-3 gap-3 mt-3">
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">E-mail</label><input type="email" className="mil-input w-full font-mono-mil" value={producerForm.email??""} onChange={e=>setProducerForm(f=>({...f,email:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Telefone</label><input className="mil-input w-full font-mono-mil" value={producerForm.phone??""} onChange={e=>setProducerForm(f=>({...f,phone:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Telefone Alt.</label><input className="mil-input w-full font-mono-mil" value={producerForm.alternatePhone??""} onChange={e=>setProducerForm(f=>({...f,alternatePhone:e.target.value}))} /></div>
+                </div>
+              </div>
+
+              {/* TÍTULO DE ELEITOR */}
+              <div className="border border-green-900/30 p-4">
+                <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">◆ DOCUMENTAÇÃO ELEITORAL</div>
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                  <div className="md:col-span-2"><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Nº Título de Eleitor</label><input className="mil-input w-full font-mono-mil" value={producerForm.voterTitle??""} onChange={e=>setProducerForm(f=>({...f,voterTitle:e.target.value}))} placeholder="0000 0000 0000" /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Seção</label><input className="mil-input w-full font-mono-mil" value={producerForm.voterSection??""} onChange={e=>setProducerForm(f=>({...f,voterSection:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Zona</label><input className="mil-input w-full font-mono-mil" value={producerForm.voterZone??""} onChange={e=>setProducerForm(f=>({...f,voterZone:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">UF</label><input className="mil-input w-full" value={producerForm.voterState??""} onChange={e=>setProducerForm(f=>({...f,voterState:e.target.value}))} placeholder="SP" maxLength={2} /></div>
+                </div>
+                <div className="mt-3"><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Município do Domicílio Eleitoral</label><input className="mil-input w-full" value={producerForm.voterMunicipality??""} onChange={e=>setProducerForm(f=>({...f,voterMunicipality:e.target.value}))} /></div>
+              </div>
+
+              {/* ENDEREÇO */}
+              <div className="border border-green-900/30 p-4">
+                <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">◈ ENDEREÇO</div>
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2"><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Logradouro</label><input className="mil-input w-full" value={producerForm.addressStreet??""} onChange={e=>setProducerForm(f=>({...f,addressStreet:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Número</label><input className="mil-input w-full" value={producerForm.addressNumber??""} onChange={e=>setProducerForm(f=>({...f,addressNumber:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Complemento</label><input className="mil-input w-full" value={producerForm.addressComplement??""} onChange={e=>setProducerForm(f=>({...f,addressComplement:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Bairro</label><input className="mil-input w-full" value={producerForm.addressNeighborhood??""} onChange={e=>setProducerForm(f=>({...f,addressNeighborhood:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">CEP</label><input className="mil-input w-full font-mono-mil" value={producerForm.addressZipCode??""} onChange={e=>setProducerForm(f=>({...f,addressZipCode:e.target.value}))} placeholder="00000-000" /></div>
+                  <div className="col-span-2"><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Cidade</label><input className="mil-input w-full" value={producerForm.addressCity??""} onChange={e=>setProducerForm(f=>({...f,addressCity:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">UF</label><input className="mil-input w-full" value={producerForm.addressState??""} onChange={e=>setProducerForm(f=>({...f,addressState:e.target.value}))} placeholder="SP" maxLength={2} /></div>
+                </div>
+              </div>
+
+              {/* IP / DIGITAL */}
+              <div className="border border-red-900/30 p-4 bg-red-900/03">
+                <div className="font-rajdhani font-bold text-xs text-red-500 tracking-widest mb-3">⬡ RASTREAMENTO DIGITAL E IP</div>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div><label className="block font-rajdhani text-[10px] text-red-700 tracking-widest uppercase mb-1">Endereço IP</label><input className="mil-input w-full font-mono-mil" value={producerForm.ipAddress??""} onChange={e=>setProducerForm(f=>({...f,ipAddress:e.target.value}))} placeholder="192.168.0.1" /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-red-700 tracking-widest uppercase mb-1">IPs Alternativos</label><input className="mil-input w-full font-mono-mil" value={producerForm.ipAddressAlt??""} onChange={e=>setProducerForm(f=>({...f,ipAddressAlt:e.target.value}))} placeholder="IP1, IP2..." /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-red-700 tracking-widest uppercase mb-1">Provedor (ISP)</label><input className="mil-input w-full" value={producerForm.ipProvider??""} onChange={e=>setProducerForm(f=>({...f,ipProvider:e.target.value}))} placeholder="Vivo, Claro..." /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-red-700 tracking-widest uppercase mb-1">Cidade / UF (IP)</label><input className="mil-input w-full" value={`${producerForm.ipCity??""}`} onChange={e=>setProducerForm(f=>({...f,ipCity:e.target.value}))} placeholder="São Paulo, SP" /></div>
+                </div>
+                <div className="grid grid-cols-3 gap-4 mt-3">
+                  {[
+                    { key:"ipIsVpn", label:"VPN Detectada" },
+                    { key:"ipIsProxy", label:"Proxy Detectado" },
+                    { key:"ipIsTor", label:"Rede Tor" },
+                  ].map(f=>(
+                    <div key={f.key} className="flex items-center gap-2">
+                      <input type="checkbox" id={f.key} checked={(producerForm as Record<string,unknown>)[f.key] as boolean ?? false} onChange={e=>setProducerForm(prev=>({...prev,[f.key]:e.target.checked}))} className="accent-red-500" />
+                      <label htmlFor={f.key} className={`font-rajdhani text-[11px] tracking-wider uppercase ${ (producerForm as Record<string,unknown>)[f.key] ? "text-red-400" : "text-green-700" }`}>{f.label}</label>
+                    </div>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-3 mt-3">
+                  <div><label className="block font-rajdhani text-[10px] text-red-700 tracking-widest uppercase mb-1">Tipo de Dispositivo</label><input className="mil-input w-full" value={producerForm.deviceType??""} onChange={e=>setProducerForm(f=>({...f,deviceType:e.target.value}))} placeholder="mobile, desktop, tablet" /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-red-700 tracking-widest uppercase mb-1">Device Fingerprint</label><input className="mil-input w-full font-mono-mil" value={producerForm.deviceFingerprint??""} onChange={e=>setProducerForm(f=>({...f,deviceFingerprint:e.target.value}))} /></div>
+                  <div className="col-span-2"><label className="block font-rajdhani text-[10px] text-red-700 tracking-widest uppercase mb-1">User Agent</label><input className="mil-input w-full font-mono-mil text-[10px]" value={producerForm.userAgent??""} onChange={e=>setProducerForm(f=>({...f,userAgent:e.target.value}))} placeholder="Mozilla/5.0..." /></div>
+                </div>
+              </div>
+
+              {/* GEOLOCALIZAÇÃO */}
+              <div className="border border-green-900/30 p-4">
+                <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">◇ GEOLOCALIZAÇÃO</div>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Latitude</label><input type="number" step="0.000001" className="mil-input w-full font-mono-mil" value={producerForm.geoLat??""} onChange={e=>setProducerForm(f=>({...f,geoLat:Number(e.target.value)||undefined}))} placeholder="-23.550520" /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Longitude</label><input type="number" step="0.000001" className="mil-input w-full font-mono-mil" value={producerForm.geoLng??""} onChange={e=>setProducerForm(f=>({...f,geoLng:Number(e.target.value)||undefined}))} placeholder="-46.633308" /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Precisão (m)</label><input type="number" className="mil-input w-full" value={producerForm.geoAccuracyMeters??""} onChange={e=>setProducerForm(f=>({...f,geoAccuracyMeters:Number(e.target.value)||undefined}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Fonte Geo</label><select className="mil-input w-full" value={producerForm.geoSource??""} onChange={e=>setProducerForm(f=>({...f,geoSource:e.target.value}))}>{["IP","PERFIL","DECLARADO","INVESTIGACAO","OUTRO"].map(s=><option key={s} value={s}>{s}</option>)}</select></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Cidade (Geo)</label><input className="mil-input w-full" value={producerForm.geoCity??""} onChange={e=>setProducerForm(f=>({...f,geoCity:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Estado (Geo)</label><input className="mil-input w-full" value={producerForm.geoState??""} onChange={e=>setProducerForm(f=>({...f,geoState:e.target.value}))} placeholder="SP" maxLength={2} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">País (Geo)</label><input className="mil-input w-full" value={producerForm.geoCountry??""} onChange={e=>setProducerForm(f=>({...f,geoCountry:e.target.value}))} placeholder="Brasil" /></div>
+                </div>
+                {producerForm.geoLat && producerForm.geoLng && (
+                  <div className="mt-3">
+                    <a href={`https://www.google.com/maps?q=${producerForm.geoLat},${producerForm.geoLng}`} target="_blank" rel="noreferrer" className="font-mono-mil text-[10px] text-green-600 hover:text-green-400">
+                      🗺️ Ver no Google Maps → {producerForm.geoLat}, {producerForm.geoLng}
+                    </a>
+                  </div>
+                )}
+              </div>
+
+              {/* IDENTIDADE DIGITAL */}
+              <div className="border border-green-900/30 p-4">
+                <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">⬠ IDENTIDADE DIGITAL / PLATAFORMA</div>
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Username</label><input className="mil-input w-full font-mono-mil" value={producerForm.platformUsername??""} onChange={e=>setProducerForm(f=>({...f,platformUsername:e.target.value}))} placeholder="@usuario" /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">User ID (plataforma)</label><input className="mil-input w-full font-mono-mil" value={producerForm.platformUserId??""} onChange={e=>setProducerForm(f=>({...f,platformUserId:e.target.value}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Seguidores</label><input type="number" className="mil-input w-full" value={producerForm.platformFollowers??""} onChange={e=>setProducerForm(f=>({...f,platformFollowers:Number(e.target.value)||undefined}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Criação da conta</label><input type="date" className="mil-input w-full" value={producerForm.platformAccountCreatedAt??""} onChange={e=>setProducerForm(f=>({...f,platformAccountCreatedAt:e.target.value}))} /></div>
+                  <div className="col-span-2"><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">URL do Perfil</label><input type="url" className="mil-input w-full font-mono-mil" value={producerForm.platformProfileUrl??""} onChange={e=>setProducerForm(f=>({...f,platformProfileUrl:e.target.value}))} /></div>
+                  <div className="col-span-3"><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Biografia do Perfil</label><textarea className="mil-input w-full" rows={2} value={producerForm.platformBio??""} onChange={e=>setProducerForm(f=>({...f,platformBio:e.target.value}))} /></div>
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mt-3">
+                  {[
+                    { key:"platformVerified", label:"Conta Verificada" },
+                    { key:"platformIsBot", label:"Suspeita de Bot" },
+                    { key:"platformIsSuspended", label:"Conta Suspensa" },
+                    { key:"platformSuspectedCoordination", label:"Coord. Inautêntica" },
+                  ].map(f=>(
+                    <div key={f.key} className="flex items-center gap-2">
+                      <input type="checkbox" id={f.key} checked={(producerForm as Record<string,unknown>)[f.key] as boolean ?? false} onChange={e=>setProducerForm(prev=>({...prev,[f.key]:e.target.checked}))} className="accent-amber-500" />
+                      <label htmlFor={f.key} className={`font-rajdhani text-[11px] tracking-wider uppercase ${ (producerForm as Record<string,unknown>)[f.key] ? "text-amber-400" : "text-green-700" }`}>{f.label}</label>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* OBSERVAÇÕES */}
+              <div>
+                <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Observações / Notas de Investigação</label>
+                <textarea className="mil-input w-full" rows={3} value={producerForm.notes??""} onChange={e=>setProducerForm(f=>({...f,notes:e.target.value}))} placeholder="Contexto adicional, fontes, metodologia..." />
+              </div>
+            </div>
+
+            <div className="flex gap-3 mt-5 flex-shrink-0 pt-4 border-t border-green-900/30">
+              <button onClick={saveProducer} disabled={savingProducer} className="mil-btn flex-1 border-red-700 text-red-400 hover:bg-red-900/20 disabled:opacity-40">
+                {savingProducer ? "⟳ SALVANDO..." : "SALVAR IDENTIFICAÇÃO"}
+              </button>
+              <button onClick={()=>setShowProducerForm(false)} className="mil-btn flex-1">CANCELAR</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── ProducerDetail — visualização dos dados do produtor ──────────────────────
+function ProducerDetail({ producer }: { producer: FNProducer }) {
+  const ID_STATUS_COLOR: Record<string, string> = {
+    NAO_IDENTIFICADO: "#6b7280",
+    PARCIALMENTE_IDENTIFICADO: "#f97316",
+    IDENTIFICADO: "#fbbf24",
+    CONFIRMADO: "#dc2626",
+    INDICIADO: "#dc2626",
+  };
+  const LEGAL_COLOR: Record<string, string> = {
+    SEM_ACAO: "#6b7280",
+    NOTIFICADO: "#fbbf24",
+    REPRESENTACAO_TSE: "#f97316",
+    ACAO_JUDICIAL: "#dc2626",
+    INDICIADO: "#dc2626",
+    CONDENADO: "#7f1d1d",
+  };
+  const CONFIDENCE_COLOR: Record<string, string> = {
+    BAIXA: "#6b7280", MEDIA: "#fbbf24", ALTA: "#f97316", CONFIRMADA: "#dc2626",
+  };
+
+  const Field = ({ label, value, mono = false, color }: { label: string; value?: string | number | boolean | null; mono?: boolean; color?: string }) => {
+    if (value === undefined || value === null || value === "" || value === false) return null;
+    const display = typeof value === "boolean" ? (value ? "SIM" : "NÃO") : String(value);
+    return (
+      <div className="border border-green-900/20 p-2">
+        <div className="font-mono-mil text-[8px] text-green-800 uppercase tracking-widest mb-0.5">{label}</div>
+        <div className={`${mono ? "font-mono-mil text-[10px]" : "font-rajdhani font-semibold text-sm"} truncate`} style={{ color: color ?? "#b8d4b8" }}>
+          {display}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* STATUS BANNER */}
+      <div className="mil-card p-4 flex items-center gap-4 flex-wrap">
+        <div className="flex items-center gap-3">
+          <div className="status-dot" style={{ background: ID_STATUS_COLOR[producer.identificationStatus ?? "NAO_IDENTIFICADO"], boxShadow: `0 0 8px ${ID_STATUS_COLOR[producer.identificationStatus ?? "NAO_IDENTIFICADO"]}`, width: 10, height: 10 }} />
+          <div>
+            <div className="font-rajdhani font-bold text-base" style={{ color: ID_STATUS_COLOR[producer.identificationStatus ?? "NAO_IDENTIFICADO"] }}>
+              {(producer.identificationStatus ?? "NAO_IDENTIFICADO").replace(/_/g, " ")}
+            </div>
+            <div className="font-mono-mil text-[9px] text-green-700">STATUS DE IDENTIFICAÇÃO</div>
+          </div>
+        </div>
+        <div className="h-6 w-px bg-green-900/40" />
+        <div>
+          <div className="font-rajdhani font-bold text-sm" style={{ color: CONFIDENCE_COLOR[producer.confidenceLevel ?? "BAIXA"] }}>
+            CONFIANÇA: {(producer.confidenceLevel ?? "BAIXA")}
+          </div>
+        </div>
+        <div className="h-6 w-px bg-green-900/40" />
+        <div>
+          <div className="font-rajdhani font-bold text-sm" style={{ color: LEGAL_COLOR[producer.legalStatus ?? "SEM_ACAO"] }}>
+            STATUS LEGAL: {(producer.legalStatus ?? "SEM_ACAO").replace(/_/g, " ")}
+          </div>
+        </div>
+        {producer.identificationSource && (
+          <>
+            <div className="h-6 w-px bg-green-900/40" />
+            <div className="font-mono-mil text-[10px] text-green-600">Fonte: {producer.identificationSource}</div>
+          </>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        {/* DADOS PESSOAIS */}
+        {(producer.fullName || producer.cpf || producer.rg || producer.birthDate) && (
+          <div className="mil-card p-4">
+            <div className="font-rajdhani font-bold text-xs text-green-400 tracking-widest mb-3">◉ DADOS PESSOAIS</div>
+            <div className="grid grid-cols-2 gap-2">
+              <Field label="Nome Completo" value={producer.fullName} color="#4ade80" />
+              <Field label="Nome Social" value={producer.socialName} />
+              <Field label="CPF" value={producer.cpf ? producer.cpf.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, "$1.$2.$3-$4") : undefined} mono />
+              <Field label="RG" value={producer.rg} mono />
+              <Field label="Nascimento" value={producer.birthDate} />
+              <Field label="Sexo" value={producer.sex} />
+              <Field label="Ocupação" value={producer.occupation} />
+              <Field label="Filiação Política" value={producer.politicalAffiliation} color="#fbbf24" />
+              <Field label="E-mail" value={producer.email} mono />
+              <Field label="Telefone" value={producer.phone} mono />
+              {producer.alternatePhone && <Field label="Tel. Alternativo" value={producer.alternatePhone} mono />}
+            </div>
+          </div>
+        )}
+
+        {/* TÍTULO DE ELEITOR */}
+        {(producer.voterTitle || producer.voterSection || producer.voterZone) && (
+          <div className="mil-card p-4">
+            <div className="font-rajdhani font-bold text-xs text-amber-400 tracking-widest mb-3">◆ TÍTULO DE ELEITOR</div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="col-span-2"><Field label="Número do Título" value={producer.voterTitle} mono color="#fbbf24" /></div>
+              <Field label="Seção" value={producer.voterSection} mono />
+              <Field label="Zona" value={producer.voterZone} mono />
+              <Field label="UF do Domicílio" value={producer.voterState} />
+              <Field label="Município" value={producer.voterMunicipality} />
+            </div>
+          </div>
+        )}
+
+        {/* ENDEREÇO */}
+        {(producer.addressStreet || producer.addressCity) && (
+          <div className="mil-card p-4">
+            <div className="font-rajdhani font-bold text-xs text-green-400 tracking-widest mb-3">◈ ENDEREÇO</div>
+            <div className="grid grid-cols-2 gap-2">
+              {producer.addressStreet && (
+                <div className="col-span-2 border border-green-900/20 p-2">
+                  <div className="font-mono-mil text-[8px] text-green-800 mb-0.5">LOGRADOURO</div>
+                  <div className="font-rajdhani font-semibold text-sm text-green-300">
+                    {producer.addressStreet}{producer.addressNumber ? `, ${producer.addressNumber}` : ""}{producer.addressComplement ? ` ${producer.addressComplement}` : ""}
+                  </div>
+                </div>
+              )}
+              <Field label="Bairro" value={producer.addressNeighborhood} />
+              <Field label="CEP" value={producer.addressZipCode} mono />
+              <Field label="Cidade" value={producer.addressCity} />
+              <Field label="Estado" value={producer.addressState} />
+            </div>
+          </div>
+        )}
+
+        {/* IP / DIGITAL */}
+        {(producer.ipAddress || producer.ipProvider) && (
+          <div className="mil-card p-4 border-red-900/30">
+            <div className="font-rajdhani font-bold text-xs text-red-400 tracking-widest mb-3">⬡ RASTREAMENTO DIGITAL</div>
+            <div className="grid grid-cols-2 gap-2">
+              <Field label="Endereço IP Principal" value={producer.ipAddress} mono color="#dc2626" />
+              <Field label="IPs Alternativos" value={producer.ipAddressAlt} mono />
+              <Field label="Provedor (ISP)" value={producer.ipProvider} />
+              <Field label="Localização do IP" value={[producer.ipCity, producer.ipState, producer.ipCountry].filter(Boolean).join(", ")} />
+            </div>
+            <div className="flex gap-3 mt-3 flex-wrap">
+              {producer.ipIsVpn && <span className="rank-badge text-[9px] text-red-400 border-red-700">⚠ VPN</span>}
+              {producer.ipIsProxy && <span className="rank-badge text-[9px] text-red-400 border-red-700">⚠ PROXY</span>}
+              {producer.ipIsTor && <span className="rank-badge text-[9px] text-red-400 border-red-700">⚠ TOR</span>}
+            </div>
+            {producer.deviceType && <Field label="Dispositivo" value={producer.deviceType} />}
+            {producer.userAgent && (
+              <div className="mt-2 border border-green-900/20 p-2">
+                <div className="font-mono-mil text-[8px] text-green-800 mb-0.5">USER AGENT</div>
+                <div className="font-mono-mil text-[9px] text-green-600 break-all">{producer.userAgent}</div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* GEOLOCALIZAÇÃO */}
+        {(producer.geoLat || producer.geoCity) && (
+          <div className="mil-card p-4">
+            <div className="font-rajdhani font-bold text-xs text-green-400 tracking-widest mb-3">◇ GEOLOCALIZAÇÃO</div>
+            <div className="grid grid-cols-2 gap-2">
+              {producer.geoLat && producer.geoLng && (
+                <div className="col-span-2 border border-green-900/20 p-2">
+                  <div className="font-mono-mil text-[8px] text-green-800 mb-0.5">COORDENADAS</div>
+                  <div className="font-mono-mil text-[11px] text-green-300">{producer.geoLat}, {producer.geoLng}</div>
+                  {producer.geoAccuracyMeters && <div className="font-mono-mil text-[9px] text-green-700 mt-0.5">Precisão: ±{producer.geoAccuracyMeters}m</div>}
+                  <a href={`https://www.google.com/maps?q=${producer.geoLat},${producer.geoLng}`} target="_blank" rel="noreferrer" className="font-mono-mil text-[9px] text-green-600 hover:text-green-400 mt-1 block">🗺️ Ver no mapa</a>
+                </div>
+              )}
+              <Field label="Cidade" value={producer.geoCity} />
+              <Field label="Estado" value={producer.geoState} />
+              <Field label="País" value={producer.geoCountry} />
+              <Field label="Fonte" value={producer.geoSource} />
+            </div>
+          </div>
+        )}
+
+        {/* IDENTIDADE DIGITAL */}
+        {(producer.platformUsername || producer.platformUserId) && (
+          <div className="mil-card p-4">
+            <div className="font-rajdhani font-bold text-xs text-blue-400 tracking-widest mb-3">⬠ PERFIL DIGITAL</div>
+            <div className="grid grid-cols-2 gap-2">
+              <Field label="Username" value={producer.platformUsername} mono color="#60a5fa" />
+              <Field label="User ID" value={producer.platformUserId} mono />
+              <Field label="Seguidores" value={producer.platformFollowers?.toLocaleString("pt-BR")} />
+              <Field label="Conta criada em" value={producer.platformAccountCreatedAt} />
+            </div>
+            {producer.platformProfileUrl && (
+              <a href={producer.platformProfileUrl} target="_blank" rel="noreferrer" className="font-mono-mil text-[10px] text-blue-500 hover:text-blue-300 mt-2 block truncate">
+                🔗 {producer.platformProfileUrl}
+              </a>
+            )}
+            {producer.platformBio && (
+              <div className="mt-2 border border-green-900/20 p-2">
+                <div className="font-mono-mil text-[8px] text-green-800 mb-0.5">BIO</div>
+                <div className="font-mono-mil text-[10px] text-green-400">{producer.platformBio}</div>
+              </div>
+            )}
+            <div className="flex gap-2 mt-3 flex-wrap">
+              {producer.platformVerified && <span className="rank-badge text-[9px] text-blue-400 border-blue-700">✓ VERIFICADO</span>}
+              {producer.platformIsBot && <span className="rank-badge text-[9px] text-red-400 border-red-700">⚠ BOT SUSPEITO</span>}
+              {producer.platformIsSuspended && <span className="rank-badge text-[9px] text-amber-400 border-amber-700">SUSPENSO</span>}
+              {producer.platformSuspectedCoordination && <span className="rank-badge text-[9px] text-red-400 border-red-700">⚠ COORD. INAUTÊNTICA</span>}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* NOTAS */}
+      {producer.notes && (
+        <div className="mil-card p-4">
+          <div className="font-rajdhani font-bold text-xs text-green-400 tracking-widest mb-2">▣ NOTAS DE INVESTIGAÇÃO</div>
+          <p className="font-mono-mil text-[11px] text-green-200 leading-relaxed whitespace-pre-wrap">{producer.notes}</p>
         </div>
       )}
     </div>

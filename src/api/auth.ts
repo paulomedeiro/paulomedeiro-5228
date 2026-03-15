@@ -21,5 +21,5 @@ export const createAuth = (env: Env, baseURL: string) => {
 // For CLI schema generation
 export const auth = createAuth(
   { DB: {} as D1Database, BETTER_AUTH_SECRET: "dev" } as Env,
-  "http://localhost:7135"
+  "http://localhost:7135/api/auth"
 );

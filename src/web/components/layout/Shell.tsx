@@ -36,8 +36,8 @@ const navGroups = [
   },
   {
     label: "ADMINISTRAÇÃO",
-    adminOnly: true,
     items: [
+      { path: "/configuracoes", label: "Configurações", icon: "⚙", desc: "Configurações" },
       { path: "/usuarios", label: "Gestão de Pessoal", icon: "◑", desc: "Usuários", adminOnly: true },
       { path: "/logs", label: "Registro de Ops.", icon: "▣", desc: "Audit Logs", adminOnly: true },
     ],

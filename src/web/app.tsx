@@ -1,9 +1,8 @@
-import { Route, Switch, useLocation, Redirect } from "wouter";
+import { Route, Switch, Redirect } from "wouter";
 import { Provider } from "./components/provider";
 import { AgentFeedback, RunableBadge } from "@runablehq/website-runtime";
 import { Shell } from "./components/layout/Shell";
 import { authClient } from "./lib/auth";
-import { useEffect } from "react";
 import SignIn from "./pages/sign-in";
 import Dashboard from "./pages/dashboard";
 import Pesquisas from "./pages/pesquisas";
@@ -11,6 +10,7 @@ import Candidatos from "./pages/candidatos";
 import Pessoas from "./pages/pessoas";
 import Cenarios from "./pages/cenarios";
 import FakeNewsPage from "./pages/fakenews";
+import Configuracoes from "./pages/configuracoes";
 import Partidos from "./pages/partidos";
 import Eleicoes from "./pages/eleicoes";
 import Ciclos from "./pages/ciclos";
@@ -36,13 +36,6 @@ function ProtectedRoute({
 
 function App() {
   const { data: session, isPending } = authClient.useSession();
-  const [location, setLocation] = useLocation();
-
-  useEffect(() => {
-    if (!isPending && !session && location !== "/sign-in") {
-      setLocation("/sign-in");
-    }
-  }, [session, isPending, location]);
 
   if (isPending) {
     return (
@@ -92,6 +85,9 @@ function App() {
         </Route>
         <Route path="/fakenews">
           <ProtectedRoute component={FakeNewsPage} user={user} />
+        </Route>
+        <Route path="/configuracoes">
+          <ProtectedRoute component={Configuracoes} user={user} />
         </Route>
         <Route path="/candidatos">
           <ProtectedRoute component={Candidatos} user={user} />

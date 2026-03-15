@@ -1,9 +1,7 @@
 import { useState } from "react";
-import { useLocation } from "wouter";
 import { authClient } from "../lib/auth";
 
 export default function SignIn() {
-  const [, setLocation] = useLocation();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -23,7 +21,8 @@ export default function SignIn() {
       const { error: err } = await authClient.signUp.email({ email, password, name });
       if (err) { setError(err.message ?? "Erro ao criar conta"); setLoading(false); return; }
     }
-    setLocation("/");
+    // Full reload: garante que a sessão seja buscada do zero, sem race condition
+    window.location.href = "/";
   };
 
   return (
