@@ -10,6 +10,7 @@ import Candidatos from "./pages/candidatos";
 import Pessoas from "./pages/pessoas";
 import Cenarios from "./pages/cenarios";
 import FakeNewsPage from "./pages/fakenews";
+import IntelBrasil from "./pages/intel-brasil";
 import Configuracoes from "./pages/configuracoes";
 import Partidos from "./pages/partidos";
 import Eleicoes from "./pages/eleicoes";
@@ -85,6 +86,9 @@ function App() {
         </Route>
         <Route path="/fakenews">
           <ProtectedRoute component={FakeNewsPage} user={user} />
+        </Route>
+        <Route path="/intel-brasil">
+          <ProtectedRoute component={IntelBrasil} user={user} />
         </Route>
         <Route path="/configuracoes">
           <ProtectedRoute component={Configuracoes} user={user} />

@@ -13,6 +13,7 @@ const navGroups = [
     label: "INTELIGÊNCIA",
     items: [
       { path: "/pesquisas", label: "Intel de Pesquisas", icon: "◈", desc: "Pesquisas Eleitorais" },
+      { path: "/intel-brasil", label: "Intel Brasil", icon: "⬡", desc: "Intel Brasil — Mapa Político" },
       { path: "/cenarios", label: "Análise de Cenários", icon: "◎", desc: "Cenários Eleitorais" },
       { path: "/fakenews", label: "Fake News", icon: "⚠", desc: "Fake News & Desinformação" },
       { path: "/candidatos", label: "Perfis de Campo", icon: "◉", desc: "Candidatos" },
@@ -241,16 +242,16 @@ export function Shell({ children, user }: ShellProps) {
         </main>
 
         {/* Status bar */}
-        <footer className="h-6 bg-[#080d08] border-t border-green-900/20 flex items-center px-4 gap-4 flex-shrink-0">
-          <div className="flex items-center gap-1.5">
+        <footer className="h-7 bg-[#080d08] border-t border-green-900/20 flex items-center px-4 gap-4 flex-shrink-0 overflow-hidden">
+          <div className="flex items-center gap-1.5 flex-shrink-0">
             <span className="status-dot online" style={{ width: 5, height: 5 }} />
-            <span className="font-mono-mil text-[9px] text-green-900">SISTEMA OPERACIONAL</span>
+            <span className="font-mono-mil text-[9px] text-green-900 whitespace-nowrap">SISTEMA OPERACIONAL</span>
           </div>
-          <span className="font-mono-mil text-[9px] text-green-900">POLITIKOS v2.6.0</span>
+          <span className="font-mono-mil text-[9px] text-green-900 whitespace-nowrap flex-shrink-0">POLITIKOS v2.6.0</span>
           <div className="flex-1" />
-          <span className="font-mono-mil text-[9px] text-green-900">1° TURNO: 04.OUT.2026</span>
-          <span className="font-mono-mil text-[9px] text-green-900/40">◆</span>
-          <span className="font-mono-mil text-[9px] text-green-900">2° TURNO: 25.OUT.2026</span>
+          <span className="font-mono-mil text-[9px] text-green-900 whitespace-nowrap flex-shrink-0">1° TURNO: 04.OUT.2026</span>
+          <span className="font-mono-mil text-[9px] text-green-900/40 flex-shrink-0">◆</span>
+          <span className="font-mono-mil text-[9px] text-green-900 whitespace-nowrap flex-shrink-0">2° TURNO: 25.OUT.2026</span>
         </footer>
       </div>
     </div>

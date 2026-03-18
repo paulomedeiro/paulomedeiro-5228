@@ -858,3 +858,120 @@ export const userAiProviderKey = sqliteTable("user_ai_provider_key", {
   index("idx_ai_key_user").on(t.userId),
   index("idx_ai_key_provider").on(t.provider),
 ]);
+
+// =========================================================
+// INTEL BRASIL — MAPA POLÍTICO MUNICIPAL
+// =========================================================
+
+export const municipalityProfile = sqliteTable("municipality_profile", {
+  id: text("id").primaryKey(),
+  jurisdictionId: text("jurisdiction_id").references(() => jurisdiction.id),
+  ibgeCode: text("ibge_code").unique(),          // código IBGE do município (7 dígitos)
+  ufCode: text("uf_code"),
+  populationEstimate: integer("population_estimate"),
+  electorateSize: integer("electorate_size"),
+
+  // Prefeito / Vice
+  mayorPersonId: text("mayor_person_id").references(() => person.id),
+  vicePersonId: text("vice_person_id").references(() => person.id),
+  mayorPartyId: text("mayor_party_id").references(() => party.id),
+  mayorPartyAcronym: text("mayor_party_acronym"),
+  mayorPartyColorHex: text("mayor_party_color_hex"),
+  mayorElectedYear: integer("mayor_elected_year"),
+  mayorOfficeRunning2026: text("mayor_office_running_2026"),   // cargo que pleiteia em 2026
+
+  // Espectro político (do prefeito)
+  politicalSpectrum: text("political_spectrum", {
+    enum: ["EXTREMA_ESQUERDA","ESQUERDA","CENTRO_ESQUERDA","CENTRO","CENTRO_DIREITA","DIREITA","EXTREMA_DIREITA"],
+  }),
+
+  // Vantagem eleitoral presidencial estimada (modo mapa candidatos)
+  presidentialLeadCandidateName: text("presidential_lead_candidate_name"),
+  presidentialLeadPartyColorHex: text("presidential_lead_party_color_hex"),
+  presidentialLeadPct: real("presidential_lead_pct"),
+
+  // Análise IA
+  aiAnalysis: text("ai_analysis"),
+  aiGeneratedAt: integer("ai_generated_at", { mode: "timestamp" }),
+
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_mun_profile_ibge").on(t.ibgeCode),
+  index("idx_mun_profile_spectrum").on(t.politicalSpectrum),
+  index("idx_mun_profile_uf").on(t.ufCode),
+]);
+
+// Políticos vinculados a municípios/estados
+export const politician = sqliteTable("politician", {
+  id: text("id").primaryKey(),
+  personId: text("person_id").notNull().references(() => person.id),
+  ibgeCode: text("ibge_code"),                  // município de referência
+  ufCode: text("uf_code"),
+  currentOffice: text("current_office"),         // Governador, Senador, Dep.Federal etc
+  currentOfficeCode: text("current_office_code"),
+  currentPartyId: text("current_party_id").references(() => party.id),
+  currentPartyAcronym: text("current_party_acronym"),
+  currentPartyColorHex: text("current_party_color_hex"),
+  officeRunning2026: text("office_running_2026"),
+  politicalSpectrum: text("political_spectrum", {
+    enum: ["EXTREMA_ESQUERDA","ESQUERDA","CENTRO_ESQUERDA","CENTRO","CENTRO_DIREITA","DIREITA","EXTREMA_DIREITA"],
+  }),
+  bio: text("bio"),
+  photoUrl: text("photo_url"),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_politician_person").on(t.personId),
+  index("idx_politician_ibge").on(t.ibgeCode),
+  index("idx_politician_uf").on(t.ufCode),
+]);
+
+// Redes sociais dos políticos
+export const politicianSocialMedia = sqliteTable("politician_social_media", {
+  id: text("id").primaryKey(),
+  politicianId: text("politician_id").notNull().references(() => politician.id, { onDelete: "cascade" }),
+  platform: text("platform", {
+    enum: ["INSTAGRAM","X_TWITTER","FACEBOOK","YOUTUBE","TIKTOK","LINKEDIN","THREADS","BLUESKY","OUTRO"],
+  }).notNull(),
+  username: text("username"),
+  profileUrl: text("profile_url"),
+  followers: integer("followers").default(0),
+  followingCount: integer("following_count").default(0),
+  followersGrowth30d: integer("followers_growth_30d").default(0),
+  followersGrowthPct: real("followers_growth_pct").default(0),
+  engagementRate: real("engagement_rate").default(0),
+  avgLikes: integer("avg_likes").default(0),
+  avgComments: integer("avg_comments").default(0),
+  avgShares: integer("avg_shares").default(0),
+  avgViews: integer("avg_views").default(0),
+  postsCount: integer("posts_count").default(0),
+  lastUpdatedAt: integer("last_updated_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+  verified: integer("verified", { mode: "boolean" }).default(false),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_social_politician").on(t.politicianId),
+]);
+
+// Histórico eleitoral
+export const politicianElectionHistory = sqliteTable("politician_election_history", {
+  id: text("id").primaryKey(),
+  politicianId: text("politician_id").notNull().references(() => politician.id, { onDelete: "cascade" }),
+  electionYear: integer("election_year").notNull(),
+  office: text("office").notNull(),
+  jurisdictionName: text("jurisdiction_name"),
+  partyAcronym: text("party_acronym"),
+  partyColorHex: text("party_color_hex"),
+  votes: integer("votes"),
+  totalValidVotes: integer("total_valid_votes"),
+  resultPct: real("result_pct"),
+  round: integer("round").default(1),
+  result: text("result", { enum: ["ELEITO","NAO_ELEITO","2_TURNO","RENUNCIOU"] }),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_election_hist_politician").on(t.politicianId),
+  index("idx_election_hist_year").on(t.electionYear),
+]);

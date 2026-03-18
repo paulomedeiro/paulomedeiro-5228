@@ -2017,6 +2017,260 @@ app.post("/settings/ai-keys/:id/test", authenticatedOnly, async (c) => {
 });
 
 // =========================================================
+// INTEL BRASIL — API Routes
+// =========================================================
+
+// ── Municipality Profile ─────────────────────────────────
+
+app.get("/intel-brasil/municipality/:ibgeCode", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const ibge = c.req.param("ibgeCode");
+  const [profile] = await db.select().from(schema.municipalityProfile).where(eq(schema.municipalityProfile.ibgeCode, ibge));
+  if (!profile) return c.json(null);
+
+  // Fetch politicians linked to this municipality
+  const politicians = await db.select().from(schema.politician).where(eq(schema.politician.ibgeCode, ibge));
+  const politicianIds = politicians.map(p => p.id);
+
+  let socialMedia: typeof schema.politicianSocialMedia.$inferSelect[] = [];
+  let electionHistory: typeof schema.politicianElectionHistory.$inferSelect[] = [];
+  if (politicianIds.length > 0) {
+    [socialMedia, electionHistory] = await Promise.all([
+      db.select().from(schema.politicianSocialMedia)
+        .where(sql`${schema.politicianSocialMedia.politicianId} IN (${sql.join(politicianIds.map(id => sql`${id}`), sql`, `)})`),
+      db.select().from(schema.politicianElectionHistory)
+        .where(sql`${schema.politicianElectionHistory.politicianId} IN (${sql.join(politicianIds.map(id => sql`${id}`), sql`, `)})`),
+    ]);
+  }
+
+  // Attach to politicians
+  const enriched = politicians.map(pol => ({
+    ...pol,
+    socialMedia: socialMedia.filter(s => s.politicianId === pol.id),
+    electionHistory: electionHistory.filter(h => h.politicianId === pol.id).sort((a,b) => b.electionYear - a.electionYear).slice(0,3),
+  }));
+
+  return c.json({ ...profile, politicians: enriched });
+});
+
+// List all profiles for map coloring
+app.get("/intel-brasil/profiles", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const profiles = await db.select({
+    ibgeCode: schema.municipalityProfile.ibgeCode,
+    ufCode: schema.municipalityProfile.ufCode,
+    politicalSpectrum: schema.municipalityProfile.politicalSpectrum,
+    mayorPartyColorHex: schema.municipalityProfile.mayorPartyColorHex,
+    presidentialLeadCandidateName: schema.municipalityProfile.presidentialLeadCandidateName,
+    presidentialLeadPartyColorHex: schema.municipalityProfile.presidentialLeadPartyColorHex,
+    presidentialLeadPct: schema.municipalityProfile.presidentialLeadPct,
+  }).from(schema.municipalityProfile);
+  return c.json(profiles);
+});
+
+app.post("/intel-brasil/municipality/:ibgeCode", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const ibge = c.req.param("ibgeCode");
+  const u = c.get("user") as schema.User;
+  const body = await c.req.json();
+
+  const [existing] = await db.select({ id: schema.municipalityProfile.id }).from(schema.municipalityProfile).where(eq(schema.municipalityProfile.ibgeCode, ibge));
+  if (existing) {
+    await db.update(schema.municipalityProfile).set({ ...body, ibgeCode: ibge, updatedAt: new Date() }).where(eq(schema.municipalityProfile.ibgeCode, ibge));
+    await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "municipality_profile", entityId: ibge });
+    return c.json({ id: existing.id, updated: true });
+  }
+  const id = nanoid();
+  await db.insert(schema.municipalityProfile).values({ id, ibgeCode: ibge, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "municipality_profile", entityId: id });
+  return c.json({ id, updated: false }, 201);
+});
+
+// ── Politicians CRUD ──────────────────────────────────────
+
+app.get("/intel-brasil/politicians", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const ibge = c.req.query("ibgeCode");
+  const uf = c.req.query("ufCode");
+  const pols = await db.select({
+    id: schema.politician.id,
+    personId: schema.politician.personId,
+    ibgeCode: schema.politician.ibgeCode,
+    ufCode: schema.politician.ufCode,
+    currentOffice: schema.politician.currentOffice,
+    currentOfficeCode: schema.politician.currentOfficeCode,
+    currentPartyAcronym: schema.politician.currentPartyAcronym,
+    currentPartyColorHex: schema.politician.currentPartyColorHex,
+    officeRunning2026: schema.politician.officeRunning2026,
+    politicalSpectrum: schema.politician.politicalSpectrum,
+    photoUrl: schema.politician.photoUrl,
+    bio: schema.politician.bio,
+    personName: schema.person.fullName,
+  }).from(schema.politician)
+    .leftJoin(schema.person, eq(schema.politician.personId, schema.person.id))
+    .where(ibge ? eq(schema.politician.ibgeCode, ibge) : uf ? eq(schema.politician.ufCode, uf) : sql`1=1`)
+    .orderBy(schema.politician.currentOffice);
+  return c.json(pols);
+});
+
+app.get("/intel-brasil/politicians/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const [pol] = await db.select().from(schema.politician).where(eq(schema.politician.id, c.req.param("id")));
+  if (!pol) return c.json({ error: "Não encontrado" }, 404);
+  const [person, socialMedia, electionHistory] = await Promise.all([
+    db.select().from(schema.person).where(eq(schema.person.id, pol.personId)),
+    db.select().from(schema.politicianSocialMedia).where(eq(schema.politicianSocialMedia.politicianId, pol.id)).orderBy(desc(schema.politicianSocialMedia.followers)),
+    db.select().from(schema.politicianElectionHistory).where(eq(schema.politicianElectionHistory.politicianId, pol.id)).orderBy(desc(schema.politicianElectionHistory.electionYear)).limit(3),
+  ]);
+  return c.json({ ...pol, person: person[0] ?? null, socialMedia, electionHistory });
+});
+
+app.post("/intel-brasil/politicians", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const body = await c.req.json();
+  const id = nanoid();
+  await db.insert(schema.politician).values({ id, ...body });
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "politician", entityId: id });
+  return c.json({ id }, 201);
+});
+
+app.put("/intel-brasil/politicians/:id", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const body = await c.req.json();
+  await db.update(schema.politician).set({ ...body, updatedAt: new Date() }).where(eq(schema.politician.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "politician", entityId: c.req.param("id") });
+  return c.json({ success: true });
+});
+
+app.delete("/intel-brasil/politicians/:id", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.politicianSocialMedia).where(eq(schema.politicianSocialMedia.politicianId, c.req.param("id")));
+  await db.delete(schema.politicianElectionHistory).where(eq(schema.politicianElectionHistory.politicianId, c.req.param("id")));
+  await db.delete(schema.politician).where(eq(schema.politician.id, c.req.param("id")));
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "DELETE", entity: "politician", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// ── Social Media ──────────────────────────────────────────
+
+app.post("/intel-brasil/politicians/:id/social-media", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user") as schema.User;
+  const politicianId = c.req.param("id");
+  // Upsert by platform
+  const [existing] = await db.select({ id: schema.politicianSocialMedia.id }).from(schema.politicianSocialMedia)
+    .where(and(eq(schema.politicianSocialMedia.politicianId, politicianId), eq(schema.politicianSocialMedia.platform, body.platform)));
+  if (existing) {
+    await db.update(schema.politicianSocialMedia).set({ ...body, lastUpdatedAt: new Date() }).where(eq(schema.politicianSocialMedia.id, existing.id));
+    return c.json({ id: existing.id, updated: true });
+  }
+  const id = nanoid();
+  await db.insert(schema.politicianSocialMedia).values({ id, politicianId, ...body });
+  return c.json({ id }, 201);
+});
+
+app.delete("/intel-brasil/politicians/:pid/social-media/:id", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.politicianSocialMedia).where(eq(schema.politicianSocialMedia.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+// ── Election History ──────────────────────────────────────
+
+app.post("/intel-brasil/politicians/:id/election-history", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA","OPERADOR"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const id = nanoid();
+  await db.insert(schema.politicianElectionHistory).values({ id, politicianId: c.req.param("id"), ...body });
+  return c.json({ id }, 201);
+});
+
+app.delete("/intel-brasil/politicians/:pid/election-history/:id", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.politicianElectionHistory).where(eq(schema.politicianElectionHistory.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+// ── AI Analysis for Municipality ──────────────────────────
+
+app.post("/intel-brasil/municipality/:ibgeCode/ai-analysis", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const ibge = c.req.param("ibgeCode");
+  const body = await c.req.json(); // { municipalityName, ufCode, politicians, profile }
+  const { municipalityName, ufCode, politicians = [], profile = {} } = body;
+
+  const politiciansBlock = politicians.map((p: Record<string, unknown>) => {
+    const history = (p.electionHistory as Record<string,unknown>[] ?? []).slice(0,3)
+      .map((h: Record<string,unknown>) => `${h.electionYear}: ${h.office} pelo ${h.partyAcronym} — ${h.votes ? `${Number(h.votes).toLocaleString("pt-BR")} votos (${h.resultPct?.toFixed?.(1) ?? "?"}%)` : "?"} — ${h.result}`)
+      .join("; ") || "sem histórico";
+    const social = (p.socialMedia as Record<string,unknown>[] ?? [])
+      .map((s: Record<string,unknown>) => `${s.platform}: ${Number(s.followers).toLocaleString("pt-BR")} seguidores, engajamento ${s.engagementRate ?? 0}%, crescimento 30d: ${s.followersGrowth30d ?? 0}`)
+      .join("; ") || "sem redes sociais";
+    return `**${p.personName ?? p.currentOffice}** (${p.currentOffice ?? "—"}, ${p.currentPartyAcronym ?? "—"})\n  Espectro: ${p.politicalSpectrum ?? "—"} | Cargo 2026: ${p.officeRunning2026 ?? "não declarado"}\n  Histórico: ${history}\n  Redes: ${social}`;
+  }).join("\n\n") || "Nenhum político cadastrado.";
+
+  const prompt = `Você é um analista político especialista em eleições brasileiras. Analise a situação política e eleitoral do seguinte município para as Eleições Gerais de 2026.
+
+## MUNICÍPIO: ${municipalityName ?? "Não informado"} — ${ufCode ?? "?"}
+- Espectro político atual (prefeito): ${profile.politicalSpectrum ?? "não informado"}
+- Eleitorado estimado: ${profile.electorateSize ? Number(profile.electorateSize).toLocaleString("pt-BR") : "não informado"}
+- Prefeito: ${profile.mayorPartyAcronym ?? "não informado"} | Cargo 2026: ${profile.mayorOfficeRunning2026 ?? "não declarado"}
+
+## POLÍTICOS DO MUNICÍPIO
+${politiciansBlock}
+
+## ANÁLISE SOLICITADA
+
+Elabore um briefing político completo cobrindo:
+
+### 1. PERFIL POLÍTICO DO MUNICÍPIO
+- Tradição eleitoral (esquerda/direita/centro) e tendências recentes
+- Bases eleitorais predominantes e grupos de influência
+
+### 2. SITUAÇÃO PARA 2026
+- Para cada político: avaliação da viabilidade, capital político acumulado e riscos
+- Quem tem mais chances nas eleições que pretende disputar
+- Candidaturas que podem surgir do município
+
+### 3. DINÂMICA DE REDES SOCIAIS
+- Quem tem maior força digital e como isso impacta a disputa
+- Análise do crescimento e engajamento vs. adversários
+
+### 4. CENÁRIOS ELEITORAIS
+- Cenário mais provável para cada cargo em disputa
+- Surpresas possíveis
+
+### 5. RECOMENDAÇÕES TÁTICAS
+Para um estrategista de campanha que atua neste município
+
+Seja direto, técnico e fundamentado. Português do Brasil, estilo briefing de inteligência política.`;
+
+  const openai = createOpenAI({
+    baseURL: c.env.AI_GATEWAY_BASE_URL,
+    apiKey: c.env.AI_GATEWAY_API_KEY,
+  });
+  const result = streamText({
+    model: openai.chat("anthropic/claude-haiku-4.5"),
+    messages: [{ role: "user", content: prompt }],
+    maxTokens: 2000,
+  });
+  return result.toTextStreamResponse();
+});
+
+app.post("/intel-brasil/municipality/:ibgeCode/save-ai", authenticatedOnly, rolesRequired("SUPERADMIN","ADMIN","ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const { aiAnalysis } = await c.req.json();
+  await db.update(schema.municipalityProfile)
+    .set({ aiAnalysis, aiGeneratedAt: new Date(), updatedAt: new Date() })
+    .where(eq(schema.municipalityProfile.ibgeCode, c.req.param("ibgeCode")));
+  return c.json({ success: true });
+});
+
+// =========================================================
 // SEED DATA
 // =========================================================
 app.post("/seed", async (c) => {
@@ -2392,7 +2646,70 @@ app.post("/seed", async (c) => {
   ];
   for (const fc of fnCandidates) { await db.insert(schema.fakeNewsCandidate).values(fc).onConflictDoNothing(); }
 
-  return c.json({ message: "Seed executado com sucesso!", entities: { cycles: 1, elections: 4, parties: 8, persons: 8, candidacies: 5, polls: 4, scenarios: 9, scenarioCandidates: 22, indicatorTypes: 10, indicatorValues: 39, calendarEvents: 16, alerts: 3, fakeNews: 5, fnMedia: 6, fnEntities: 8, fnCandidates: 3 } });
+  // ── Intel Brasil seed ─────────────────────────────────
+  const munProfiles = [
+    { id: "mp1", ibgeCode: "3550308", ufCode: "SP", populationEstimate: 12325232, electorateSize: 9080087, mayorPartyAcronym: "PT", mayorPartyColorHex: "#dc2626", mayorElectedYear: 2024, mayorOfficeRunning2026: "Deputado Federal", politicalSpectrum: "ESQUERDA" as const, presidentialLeadCandidateName: "Lula", presidentialLeadPartyColorHex: "#dc2626", presidentialLeadPct: 48.2 },
+    { id: "mp2", ibgeCode: "3304557", ufCode: "RJ", populationEstimate: 6775561, electorateSize: 5120000, mayorPartyAcronym: "PL", mayorPartyColorHex: "#1a56db", mayorElectedYear: 2024, mayorOfficeRunning2026: "Governador", politicalSpectrum: "DIREITA" as const, presidentialLeadCandidateName: "Bolsonaro", presidentialLeadPartyColorHex: "#1a56db", presidentialLeadPct: 44.1 },
+    { id: "mp3", ibgeCode: "3106200", ufCode: "MG", populationEstimate: 2722000, electorateSize: 2100000, mayorPartyAcronym: "PSD", mayorPartyColorHex: "#059669", mayorElectedYear: 2024, mayorOfficeRunning2026: "Senador", politicalSpectrum: "CENTRO" as const, presidentialLeadCandidateName: "Lula", presidentialLeadPartyColorHex: "#dc2626", presidentialLeadPct: 38.5 },
+    { id: "mp4", ibgeCode: "5300108", ufCode: "DF", populationEstimate: 3094325, electorateSize: 2450000, mayorPartyAcronym: "MDB", mayorPartyColorHex: "#7c3aed", mayorElectedYear: 2024, mayorOfficeRunning2026: "Governador do DF", politicalSpectrum: "CENTRO_DIREITA" as const, presidentialLeadCandidateName: "Tarcísio", presidentialLeadPartyColorHex: "#1a56db", presidentialLeadPct: 39.0 },
+    { id: "mp5", ibgeCode: "4314902", ufCode: "RS", populationEstimate: 1492530, electorateSize: 1200000, mayorPartyAcronym: "PSDB", mayorPartyColorHex: "#2563eb", mayorElectedYear: 2024, mayorOfficeRunning2026: "Deputado Federal", politicalSpectrum: "CENTRO_DIREITA" as const, presidentialLeadCandidateName: "Bolsonaro", presidentialLeadPartyColorHex: "#1a56db", presidentialLeadPct: 41.3 },
+    { id: "mp6", ibgeCode: "2927408", ufCode: "BA", populationEstimate: 2902927, electorateSize: 2350000, mayorPartyAcronym: "PT", mayorPartyColorHex: "#dc2626", mayorElectedYear: 2024, mayorOfficeRunning2026: "Senador", politicalSpectrum: "ESQUERDA" as const, presidentialLeadCandidateName: "Lula", presidentialLeadPartyColorHex: "#dc2626", presidentialLeadPct: 61.8 },
+  ];
+  for (const mp of munProfiles) {
+    await db.insert(schema.municipalityProfile).values(mp).onConflictDoNothing();
+  }
+
+  // Seed politicians
+  const politiciansData = [
+    { id: "pol1", personId: "pe6", ibgeCode: "3550308", ufCode: "SP", currentOffice: "Governador", currentOfficeCode: "GOVERNADOR", currentPartyAcronym: "PL", currentPartyColorHex: "#1a56db", officeRunning2026: "Presidente da República", politicalSpectrum: "DIREITA" as const, bio: "Governador de São Paulo desde 2023. Ex-ministro da Infraestrutura." },
+    { id: "pol2", personId: "pe2", ibgeCode: "3550308", ufCode: "SP", currentOffice: "Presidente da República", currentOfficeCode: "PRESIDENTE", currentPartyAcronym: "PT", currentPartyColorHex: "#dc2626", officeRunning2026: "Presidente da República", politicalSpectrum: "ESQUERDA" as const, bio: "Presidente da República. Ex-presidente 2003–2010." },
+    { id: "pol3", personId: "pe1", ibgeCode: "3304557", ufCode: "RJ", currentOffice: "Ex-Presidente", currentOfficeCode: "PRESIDENTE", currentPartyAcronym: "PL", currentPartyColorHex: "#1a56db", officeRunning2026: "Presidente da República", politicalSpectrum: "EXTREMA_DIREITA" as const, bio: "Ex-Presidente 2019–2022." },
+    { id: "pol4", personId: "pe7", ibgeCode: "3304557", ufCode: "RJ", currentOffice: "Prefeito", currentOfficeCode: "PREFEITO", currentPartyAcronym: "PSD", currentPartyColorHex: "#059669", officeRunning2026: "Governador do RJ", politicalSpectrum: "CENTRO" as const, bio: "Prefeito do Rio de Janeiro desde 2021." },
+  ];
+  for (const pol of politiciansData) {
+    await db.insert(schema.politician).values(pol).onConflictDoNothing();
+  }
+
+  // Seed social media
+  const socialData = [
+    { id: "sm1", politicianId: "pol1", platform: "INSTAGRAM" as const, username: "@tarcisiogdf", profileUrl: "https://instagram.com/tarcisiogdf", followers: 4800000, followersGrowth30d: 120000, followersGrowthPct: 2.5, engagementRate: 3.2, avgLikes: 85000, avgComments: 3200, verified: true },
+    { id: "sm2", politicianId: "pol1", platform: "X_TWITTER" as const, username: "@tarcisiogdf", profileUrl: "https://twitter.com/tarcisiogdf", followers: 2100000, followersGrowth30d: 45000, followersGrowthPct: 2.1, engagementRate: 1.8, avgLikes: 12000, avgComments: 1800, verified: true },
+    { id: "sm3", politicianId: "pol2", platform: "INSTAGRAM" as const, username: "@lulaoficial", profileUrl: "https://instagram.com/lulaoficial", followers: 6200000, followersGrowth30d: 80000, followersGrowthPct: 1.3, engagementRate: 2.1, avgLikes: 95000, avgComments: 8500, verified: true },
+    { id: "sm4", politicianId: "pol3", platform: "INSTAGRAM" as const, username: "@jairmessiasbolsonaro", profileUrl: "https://instagram.com/jairmessiasbolsonaro", followers: 17800000, followersGrowth30d: 250000, followersGrowthPct: 1.4, engagementRate: 4.8, avgLikes: 420000, avgComments: 35000, verified: true },
+    { id: "sm5", politicianId: "pol3", platform: "X_TWITTER" as const, username: "@jairbolsonaro", profileUrl: "https://twitter.com/jairbolsonaro", followers: 8900000, followersGrowth30d: 95000, followersGrowthPct: 1.1, engagementRate: 2.9, avgLikes: 85000, avgComments: 12000, verified: true },
+  ];
+  for (const sm of socialData) {
+    await db.insert(schema.politicianSocialMedia).values(sm).onConflictDoNothing();
+  }
+
+  // Seed election history
+  const electionHistData = [
+    { id: "eh1", politicianId: "pol1", electionYear: 2022, office: "Governador de SP", jurisdictionName: "São Paulo", partyAcronym: "PL", partyColorHex: "#1a56db", votes: 12301644, totalValidVotes: 23150000, resultPct: 53.1, result: "ELEITO" as const },
+    { id: "eh2", politicianId: "pol1", electionYear: 2018, office: "Deputado Federal", jurisdictionName: "Rio de Janeiro", partyAcronym: "PSL", partyColorHex: "#f97316", votes: 325400, totalValidVotes: 4800000, resultPct: 6.8, result: "ELEITO" as const },
+    { id: "eh3", politicianId: "pol2", electionYear: 2022, office: "Presidente da República", jurisdictionName: "Brasil", partyAcronym: "PT", partyColorHex: "#dc2626", votes: 60345999, totalValidVotes: 118303482, resultPct: 51.0, result: "ELEITO" as const },
+    { id: "eh4", politicianId: "pol2", electionYear: 2018, office: "Presidente da República", jurisdictionName: "Brasil", partyAcronym: "PT", partyColorHex: "#dc2626", votes: 31341671, totalValidVotes: 104808893, resultPct: 44.9, result: "NAO_ELEITO" as const },
+    { id: "eh5", politicianId: "pol3", electionYear: 2022, office: "Presidente da República", jurisdictionName: "Brasil", partyAcronym: "PL", partyColorHex: "#1a56db", votes: 58206354, totalValidVotes: 118303482, resultPct: 49.1, result: "NAO_ELEITO" as const },
+    { id: "eh6", politicianId: "pol3", electionYear: 2018, office: "Presidente da República", jurisdictionName: "Brasil", partyAcronym: "PSL", partyColorHex: "#f97316", votes: 57797847, totalValidVotes: 104808893, resultPct: 55.1, result: "ELEITO" as const },
+    { id: "eh7", politicianId: "pol4", electionYear: 2024, office: "Prefeito do Rio de Janeiro", jurisdictionName: "Rio de Janeiro", partyAcronym: "PSD", partyColorHex: "#059669", votes: 1102396, totalValidVotes: 2850000, resultPct: 59.4, result: "ELEITO" as const },
+    { id: "eh8", politicianId: "pol4", electionYear: 2020, office: "Prefeito do Rio de Janeiro", jurisdictionName: "Rio de Janeiro", partyAcronym: "DEM", partyColorHex: "#2563eb", votes: 773450, totalValidVotes: 2600000, resultPct: 64.3, result: "ELEITO" as const },
+  ];
+  for (const eh of electionHistData) {
+    await db.insert(schema.politicianElectionHistory).values(eh).onConflictDoNothing();
+  }
+
+  // ── DF Regiões Administrativas seed ─────────────────────────────
+  const dfRaProfiles = [
+    { id: "df-ra-01", ibgeCode: "DF-RA-01", ufCode: "DF", populationEstimate: 220393, mayorPartyAcronym: "MDB", mayorPartyColorHex: "#7c3aed", mayorOfficeRunning2026: "Deputado Distrital", politicalSpectrum: "CENTRO" as const, presidentialLeadCandidateName: "Lula", presidentialLeadPartyColorHex: "#dc2626", presidentialLeadPct: 38.2 },
+    { id: "df-ra-03", ibgeCode: "DF-RA-03", ufCode: "DF", populationEstimate: 240112, mayorPartyAcronym: "PL", mayorPartyColorHex: "#1a56db", mayorOfficeRunning2026: "Deputado Federal", politicalSpectrum: "DIREITA" as const, presidentialLeadCandidateName: "Bolsonaro", presidentialLeadPartyColorHex: "#1a56db", presidentialLeadPct: 47.5 },
+    { id: "df-ra-09", ibgeCode: "DF-RA-09", ufCode: "DF", populationEstimate: 489351, mayorPartyAcronym: "PT", mayorPartyColorHex: "#dc2626", mayorOfficeRunning2026: "Senador", politicalSpectrum: "ESQUERDA" as const, presidentialLeadCandidateName: "Lula", presidentialLeadPartyColorHex: "#dc2626", presidentialLeadPct: 52.1 },
+    { id: "df-ra-20", ibgeCode: "DF-RA-20", ufCode: "DF", populationEstimate: 145569, mayorPartyAcronym: "PSDB", mayorPartyColorHex: "#2563eb", mayorOfficeRunning2026: "Deputado Distrital", politicalSpectrum: "CENTRO_DIREITA" as const, presidentialLeadCandidateName: "Tarcísio", presidentialLeadPartyColorHex: "#1a56db", presidentialLeadPct: 41.0 },
+    { id: "df-ra-16", ibgeCode: "DF-RA-16", ufCode: "DF", populationEstimate: 29152, mayorPartyAcronym: "PL", mayorPartyColorHex: "#1a56db", mayorOfficeRunning2026: "Deputado Distrital", politicalSpectrum: "EXTREMA_DIREITA" as const, presidentialLeadCandidateName: "Bolsonaro", presidentialLeadPartyColorHex: "#1a56db", presidentialLeadPct: 61.3 },
+  ];
+  for (const ra of dfRaProfiles) {
+    await db.insert(schema.municipalityProfile).values(ra).onConflictDoNothing();
+  }
+
+  return c.json({ message: "Seed executado com sucesso!", entities: { cycles: 1, elections: 4, parties: 8, persons: 8, candidacies: 5, polls: 4, scenarios: 9, scenarioCandidates: 22, indicatorTypes: 10, indicatorValues: 39, calendarEvents: 16, alerts: 3, fakeNews: 5, fnMedia: 6, fnEntities: 8, fnCandidates: 3, munProfiles: 6, dfRaProfiles: 5, politicians: 4, socialMedia: 5, electionHistory: 8 } });
 });
 
 export default app;
