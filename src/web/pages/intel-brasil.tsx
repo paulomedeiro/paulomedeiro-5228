@@ -127,8 +127,9 @@ export default function IntelBrasil() {
   const [munDetailLoading, setMunDetailLoading] = useState(false);
   const [mapMode, setMapMode] = useState<MapMode>("spectrum");
   const [consolidation, setConsolidation] = useState<{ candidates: { name: string; partyColorHex?: string; indicators: Record<string, { avg: number }> }[] } | null>(null);
-  const [zoom, setZoom] = useState(1);
+  const [zoom, setZoom] = useState(2);  // zoom inicial 2× — Brasil bem visível; ⊙ volta a zoom=1 (Brasil inteiro)
   const [center, setCenter] = useState<[number, number]>([-52, -15]);
+  const [showChart, setShowChart] = useState(false); // gráfico presidencial oculto por padrão
 
   // AI state for municipality
   const [aiText, setAiText] = useState("");
@@ -302,8 +303,8 @@ export default function IntelBrasil() {
             MAPA POLÍTICO MUNICIPAL — ELEIÇÕES GERAIS 2026
           </p>
         </div>
-        {/* Map mode toggle */}
-        <div className="flex items-center gap-2">
+        {/* Map mode toggle + chart toggle */}
+        <div className="flex items-center gap-2 flex-wrap">
           <span className="font-mono-mil text-[9px] text-green-700">VISUALIZAÇÃO:</span>
           <button onClick={() => setMapMode("spectrum")} className={`font-rajdhani text-[9px] font-bold tracking-widest uppercase px-3 py-1 border transition-all ${mapMode === "spectrum" ? "border-green-500 bg-green-900/30 text-green-400" : "border-green-900/40 text-green-800"}`}>
             ESPECTRO POLÍTICO
@@ -311,11 +312,18 @@ export default function IntelBrasil() {
           <button onClick={() => setMapMode("candidate")} className={`font-rajdhani text-[9px] font-bold tracking-widest uppercase px-3 py-1 border transition-all ${mapMode === "candidate" ? "border-amber-500 bg-amber-900/20 text-amber-400" : "border-green-900/40 text-green-800"}`}>
             CANDIDATOS PRESIDENCIAIS
           </button>
+          <div className="h-4 w-px bg-green-900/40" />
+          <button
+            onClick={() => setShowChart(s => !s)}
+            className={`font-rajdhani text-[9px] font-bold tracking-widest uppercase px-3 py-1 border transition-all ${showChart ? "border-amber-600/60 bg-amber-900/10 text-amber-500" : "border-green-900/40 text-green-800 hover:text-green-600"}`}
+          >
+            {showChart ? "▲ OCULTAR GRÁFICO" : "◈ GRÁFICO PRESIDENCIAL"}
+          </button>
         </div>
       </div>
 
-      {/* ── TOP BAR: Gráfico presidencial + legenda ── */}
-      <div className="mil-card p-3 flex-shrink-0">
+      {/* ── TOP BAR: Gráfico presidencial + legenda (colapsável) ── */}
+      {showChart && <div className="mil-card p-3 flex-shrink-0">
         <div className="flex items-center gap-3 mb-2">
           <h2 className="font-rajdhani font-bold text-xs text-green-400 tracking-widest">
             ◈ INTENÇÃO DE VOTO — PRESIDENTE DA REPÚBLICA (CONSOLIDADO)
@@ -352,7 +360,7 @@ export default function IntelBrasil() {
             </div>
           </div>
         </div>
-      </div>
+      </div>}
 
       {/* ── MAIN: Mapa + Drawer ── */}
       <div className="flex flex-1 gap-3 min-h-0 overflow-hidden">
@@ -387,7 +395,7 @@ export default function IntelBrasil() {
           {/* Zoom controls */}
           <div className="absolute bottom-4 right-4 z-10 flex flex-col gap-1">
             {[
-              { label: "+", action: () => setZoom(z => Math.min(z * 1.5, 12)) },
+              { label: "+", action: () => setZoom(z => Math.min(z * 1.5, 50)) },
               { label: "−", action: () => setZoom(z => Math.max(z / 1.5, 1)) },
               { label: "⊙", action: () => { setZoom(1); setCenter([-52, -15]); } },
             ].map(b => (
@@ -409,10 +417,10 @@ export default function IntelBrasil() {
 
           <ComposableMap
             projection="geoMercator"
-            projectionConfig={{ center: [-52, -15], scale: 950 }}
+            projectionConfig={{ center: [-52, -15], scale: 1400 }}
             style={{ width: "100%", height: "100%", background: "#080d08" }}
           >
-            <ZoomableGroup zoom={zoom} center={center} onMoveEnd={({ coordinates, zoom: z }) => { setCenter(coordinates as [number,number]); setZoom(z); }}>
+            <ZoomableGroup zoom={zoom} center={center} maxZoom={50} onMoveEnd={({ coordinates, zoom: z }) => { setCenter(coordinates as [number,number]); setZoom(z); }}>
               {/* States layer */}
               <Geographies geography={STATES_GEO_URL}>
                 {({ geographies }) =>
