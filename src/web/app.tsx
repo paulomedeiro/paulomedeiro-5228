@@ -1,6 +1,6 @@
 import { Route, Switch, Redirect } from "wouter";
 import { Provider } from "./components/provider";
-import { AgentFeedback, RunableBadge } from "@runablehq/website-runtime";
+import { AgentFeedback } from "@runablehq/website-runtime";
 import { Shell } from "./components/layout/Shell";
 import { authClient } from "./lib/auth";
 import SignIn from "./pages/sign-in";
@@ -125,7 +125,6 @@ function App() {
         </Route>
       </Switch>
       {import.meta.env.DEV && <AgentFeedback />}
-      {import.meta.env.DEV && <RunableBadge />}
     </Provider>
   );
 }
