@@ -1,6 +1,31 @@
 import { useEffect, useState, useCallback } from "react";
 import { authClient } from "../lib/auth";
 
+// ─── tipos API Keys ───────────────────────────────────────────────────────────
+
+interface PublicApiKey {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  scopes: string | string[];
+  isActive: boolean;
+  expiresAt?: number | null;
+  lastUsedAt?: number | null;
+  createdAt: number;
+}
+
+const SCOPE_COLORS: Record<string, string> = {
+  read: "#22c55e",
+  write: "#f59e0b",
+  admin: "#ef4444",
+};
+
+const SCOPE_LABELS: Record<string, string> = {
+  read: "Leitura",
+  write: "Escrita",
+  admin: "Admin",
+};
+
 // ─── tipos ────────────────────────────────────────────────────────────────────
 
 interface AiKey {
@@ -110,6 +135,17 @@ export default function Configuracoes() {
   const [showKey, setShowKey] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<ProviderCode | null>(null);
 
+  // ── Public API Keys state ─────────────────────────────────────────────────
+  const [apiKeys, setApiKeys] = useState<PublicApiKey[]>([]);
+  const [apiKeysLoading, setApiKeysLoading] = useState(false);
+  const [showCreateKeyModal, setShowCreateKeyModal] = useState(false);
+  const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyScopes, setNewKeyScopes] = useState<string[]>(["read"]);
+  const [newKeyExpiry, setNewKeyExpiry] = useState("");
+  const [creatingKey, setCreatingKey] = useState(false);
+  const [createdKeyValue, setCreatedKeyValue] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState(false);
+
   const fetchKeys = useCallback(async () => {
     setLoading(true);
     const r = await fetch("/api/settings/ai-keys");
@@ -166,6 +202,68 @@ export default function Configuracoes() {
       fetchKeys();
     }
     setTesting(null);
+  };
+
+  // ── Public API Keys helpers ───────────────────────────────────────────────
+  const fetchApiKeys = useCallback(async () => {
+    // We need a valid session-based API key to call /api/v1/api-keys
+    // We use our internal /api/settings/api-keys proxy instead
+    setApiKeysLoading(true);
+    try {
+      const r = await fetch("/api/settings/api-keys");
+      if (r.ok) {
+        const d = await r.json();
+        setApiKeys(Array.isArray(d) ? d : (d.data ?? []));
+      }
+    } catch { /* ignore */ }
+    setApiKeysLoading(false);
+  }, []);
+
+  useEffect(() => { fetchApiKeys(); }, [fetchApiKeys]);
+
+  const createApiKey = async () => {
+    if (!newKeyName.trim()) return;
+    setCreatingKey(true);
+    try {
+      const r = await fetch("/api/settings/api-keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: newKeyName.trim(),
+          scopes: newKeyScopes,
+          expiresAt: newKeyExpiry || null,
+        }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        setCreatedKeyValue(d.key);
+        setNewKeyName("");
+        setNewKeyScopes(["read"]);
+        setNewKeyExpiry("");
+        fetchApiKeys();
+      }
+    } catch { /* ignore */ }
+    setCreatingKey(false);
+  };
+
+  const toggleApiKey = async (id: string, currentActive: boolean) => {
+    await fetch(`/api/settings/api-keys/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isActive: !currentActive }),
+    });
+    fetchApiKeys();
+  };
+
+  const deleteApiKey = async (id: string) => {
+    if (!confirm("Revogar e excluir esta API Key permanentemente?")) return;
+    await fetch(`/api/settings/api-keys/${id}`, { method: "DELETE" });
+    fetchApiKeys();
+  };
+
+  const getScopes = (s: string | string[]): string[] => {
+    if (Array.isArray(s)) return s;
+    try { return JSON.parse(s); } catch { return [s]; }
   };
 
   // Agrupar: chaves cadastradas + provedores sem chave
@@ -373,6 +471,208 @@ export default function Configuracoes() {
           </div>
         </div>
       </section>
+
+      {/* ── SEÇÃO: CHAVES DE API PÚBLICA ── */}
+      <section>
+        <div className="flex items-center gap-3 mb-4">
+          <div className="h-px flex-1 bg-green-900/30" />
+          <span className="font-rajdhani font-bold text-sm text-green-400 tracking-widest uppercase">
+            ◉ CHAVES DE API PÚBLICA
+          </span>
+          <div className="h-px flex-1 bg-green-900/30" />
+        </div>
+        <p className="font-mono-mil text-[10px] text-green-700 mb-4">
+          Gere chaves para integrar sistemas externos via <span className="text-green-400">/api/v1/</span>.
+          {" "}Use o header <span className="text-green-400">X-API-Key: pk_live_...</span> em cada requisição.
+          {" "}<a href="/api/docs" target="_blank" rel="noreferrer" className="text-blue-400 hover:text-blue-300">📖 Ver documentação Swagger →</a>
+        </p>
+
+        <div className="mil-card p-4 mb-3">
+          <div className="flex items-center justify-between mb-3">
+            <div className="font-mono-mil text-[10px] text-green-700">
+              {apiKeysLoading ? "⟳ CARREGANDO..." : `${apiKeys.length} CHAVE${apiKeys.length !== 1 ? "S" : ""} CADASTRADA${apiKeys.length !== 1 ? "S" : ""}`}
+            </div>
+            <button
+              onClick={() => { setShowCreateKeyModal(true); setCreatedKeyValue(null); }}
+              className="mil-btn text-xs px-3 py-1"
+            >
+              + NOVA CHAVE
+            </button>
+          </div>
+
+          {apiKeys.length === 0 && !apiKeysLoading && (
+            <p className="font-mono-mil text-[10px] text-green-800 text-center py-4">
+              Nenhuma chave cadastrada. Crie sua primeira chave de API.
+            </p>
+          )}
+
+          <div className="space-y-2">
+            {apiKeys.map(ak => {
+              const scopes = getScopes(ak.scopes);
+              return (
+                <div key={ak.id} className={`border p-3 flex flex-col gap-2 ${ak.isActive ? "border-green-900/40 bg-green-900/5" : "border-red-900/30 bg-red-900/5 opacity-60"}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-rajdhani font-bold text-sm text-green-300">{ak.name}</span>
+                        {!ak.isActive && (
+                          <span className="font-mono-mil text-[8px] text-red-400 border border-red-700 px-1">REVOGADA</span>
+                        )}
+                      </div>
+                      <div className="font-mono-mil text-[9px] text-green-700 mt-0.5">
+                        {ak.keyPrefix}••••••••••••••••••
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {scopes.map(s => (
+                        <span key={s} className="font-mono-mil text-[8px] px-1 border" style={{ color: SCOPE_COLORS[s] ?? "#22c55e", borderColor: SCOPE_COLORS[s] ?? "#22c55e" }}>
+                          {SCOPE_LABELS[s] ?? s}
+                        </span>
+                      ))}
+                      <button
+                        onClick={() => toggleApiKey(ak.id, ak.isActive)}
+                        className={`font-mono-mil text-[9px] px-2 py-0.5 border transition-colors ${ak.isActive ? "border-amber-700 text-amber-400 hover:bg-amber-900/20" : "border-green-700 text-green-400 hover:bg-green-900/20"}`}
+                      >
+                        {ak.isActive ? "REVOGAR" : "ATIVAR"}
+                      </button>
+                      <button
+                        onClick={() => deleteApiKey(ak.id)}
+                        className="font-mono-mil text-[9px] px-2 py-0.5 border border-red-900 text-red-600 hover:text-red-400 hover:bg-red-900/20 transition-colors"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-4 font-mono-mil text-[9px] text-green-800">
+                    <span>CRIADA: {fmtDate(ak.createdAt)}</span>
+                    {ak.lastUsedAt && <span>ÚLTIMO USO: {fmtDate(ak.lastUsedAt)}</span>}
+                    {ak.expiresAt && <span className={new Date(ak.expiresAt * 1000) < new Date() ? "text-red-500" : "text-amber-600"}>EXPIRA: {fmtDate(ak.expiresAt)}</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* ── MODAL: CRIAR NOVA API KEY ── */}
+      {showCreateKeyModal && (
+        <div className="fixed inset-0 bg-black/90 flex items-center justify-center z-50 p-4">
+          <div className="mil-card p-6 w-full max-w-md angled-card">
+            {createdKeyValue ? (
+              /* Exibe chave criada — apenas uma vez */
+              <>
+                <div className="flex items-center gap-2 mb-4">
+                  <span className="text-green-400 text-xl">🔑</span>
+                  <h2 className="font-rajdhani font-bold text-lg text-green-400">CHAVE CRIADA COM SUCESSO</h2>
+                </div>
+                <div className="mb-3 p-3 bg-amber-900/10 border border-amber-700/50">
+                  <p className="font-mono-mil text-[10px] text-amber-400 mb-2">
+                    ⚠ COPIE AGORA — esta chave não será exibida novamente.
+                  </p>
+                  <div className="font-mono-mil text-[11px] text-green-300 break-all select-all bg-black/40 p-2">
+                    {createdKeyValue}
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(createdKeyValue);
+                    setCopiedKey(true);
+                    setTimeout(() => setCopiedKey(false), 2000);
+                  }}
+                  className="mil-btn w-full mb-3"
+                >
+                  {copiedKey ? "✓ COPIADO!" : "📋 COPIAR CHAVE"}
+                </button>
+                <div className="font-mono-mil text-[9px] text-green-800 mb-4 space-y-1">
+                  <p>Use no header da requisição:</p>
+                  <p className="text-green-600 select-all">X-API-Key: {createdKeyValue}</p>
+                  <p>Ou via Authorization:</p>
+                  <p className="text-green-600 select-all">Authorization: Bearer {createdKeyValue}</p>
+                </div>
+                <button
+                  onClick={() => { setShowCreateKeyModal(false); setCreatedKeyValue(null); setCopiedKey(false); }}
+                  className="mil-btn w-full border-green-700 text-green-400"
+                >
+                  FECHAR
+                </button>
+              </>
+            ) : (
+              /* Formulário de criação */
+              <>
+                <div className="flex items-center gap-2 mb-5">
+                  <span className="text-green-400 text-xl">🔑</span>
+                  <h2 className="font-rajdhani font-bold text-lg text-green-400">NOVA CHAVE DE API</h2>
+                </div>
+                <div className="space-y-4">
+                  <div>
+                    <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">
+                      Nome / Descrição *
+                    </label>
+                    <input
+                      type="text"
+                      className="mil-input w-full"
+                      value={newKeyName}
+                      onChange={e => setNewKeyName(e.target.value)}
+                      placeholder="Ex: Integração Power BI, Dashboard Externo..."
+                      autoFocus
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-2">
+                      Escopos
+                    </label>
+                    <div className="flex gap-2">
+                      {(["read", "write", "admin"] as const).map(scope => (
+                        <label key={scope} className="flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={newKeyScopes.includes(scope)}
+                            onChange={e => setNewKeyScopes(prev => e.target.checked ? [...prev, scope] : prev.filter(s => s !== scope))}
+                            className="accent-green-500"
+                          />
+                          <span className="font-mono-mil text-[10px]" style={{ color: SCOPE_COLORS[scope] }}>
+                            {SCOPE_LABELS[scope]}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                    <p className="font-mono-mil text-[9px] text-green-800 mt-1">
+                      read = GET • write = POST/PUT • admin = DELETE + audit logs
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">
+                      Expiração (opcional)
+                    </label>
+                    <input
+                      type="date"
+                      className="mil-input w-full"
+                      value={newKeyExpiry}
+                      onChange={e => setNewKeyExpiry(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="flex gap-3 mt-5">
+                  <button
+                    onClick={createApiKey}
+                    disabled={creatingKey || !newKeyName.trim() || newKeyScopes.length === 0}
+                    className="mil-btn flex-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    {creatingKey ? "⟳ GERANDO..." : "GERAR CHAVE"}
+                  </button>
+                  <button
+                    onClick={() => { setShowCreateKeyModal(false); setCreatedKeyValue(null); }}
+                    className="mil-btn flex-1 border-red-700 text-red-400 hover:bg-red-900/20"
+                  >
+                    CANCELAR
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ── MODAL: INSERIR CHAVE ── */}
       {showForm && (

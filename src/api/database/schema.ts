@@ -975,3 +975,23 @@ export const politicianElectionHistory = sqliteTable("politician_election_histor
   index("idx_election_hist_politician").on(t.politicianId),
   index("idx_election_hist_year").on(t.electionYear),
 ]);
+
+// =========================================================
+// API KEYS — Autenticação para Integração Externa
+// =========================================================
+
+export const apiKey = sqliteTable("api_key", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  keyHash: text("key_hash").notNull().unique(),
+  keyPrefix: text("key_prefix").notNull(),
+  scopes: text("scopes").notNull().default("read"),
+  userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
+  isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
+  expiresAt: integer("expires_at", { mode: "timestamp" }),
+  lastUsedAt: integer("last_used_at", { mode: "timestamp" }),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_api_key_hash").on(t.keyHash),
+  index("idx_api_key_user").on(t.userId),
+]);

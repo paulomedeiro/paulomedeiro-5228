@@ -8,6 +8,9 @@ import { createAuth } from "./auth";
 import { authMiddleware, authenticatedOnly, rolesRequired } from "./middleware/auth";
 import { eq, desc, and, like, sql, count } from "drizzle-orm";
 import { nanoid } from "nanoid";
+import { swaggerUI } from "@hono/swagger-ui";
+import v1 from "./v1/index";
+import { openApiSpec } from "./v1/openapi";
 
 type Env = { DB: D1Database; BETTER_AUTH_SECRET: string };
 type Variables = { user: schema.User | null; session: schema.Session | null };
@@ -2711,5 +2714,85 @@ app.post("/seed", async (c) => {
 
   return c.json({ message: "Seed executado com sucesso!", entities: { cycles: 1, elections: 4, parties: 8, persons: 8, candidacies: 5, polls: 4, scenarios: 9, scenarioCandidates: 22, indicatorTypes: 10, indicatorValues: 39, calendarEvents: 16, alerts: 3, fakeNews: 5, fnMedia: 6, fnEntities: 8, fnCandidates: 3, munProfiles: 6, dfRaProfiles: 5, politicians: 4, socialMedia: 5, electionHistory: 8 } });
 });
+
+// =========================================================
+// SETTINGS — PUBLIC API KEYS (session-auth proxy)
+// =========================================================
+
+// SHA-256 helper (same as v1/index.ts)
+async function sha256Hex(text: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const hashBuffer = await crypto.subtle.digest("SHA-256", encoder.encode(text));
+  return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+app.get("/settings/api-keys", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const keys = await db.select({
+    id: schema.apiKey.id,
+    name: schema.apiKey.name,
+    keyPrefix: schema.apiKey.keyPrefix,
+    scopes: schema.apiKey.scopes,
+    isActive: schema.apiKey.isActive,
+    expiresAt: schema.apiKey.expiresAt,
+    lastUsedAt: schema.apiKey.lastUsedAt,
+    createdAt: schema.apiKey.createdAt,
+  }).from(schema.apiKey).where(eq(schema.apiKey.userId, u.id)).orderBy(desc(schema.apiKey.createdAt));
+  return c.json({ data: keys });
+});
+
+app.post("/settings/api-keys", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const body = await c.req.json();
+  const { name, scopes = ["read"], expiresAt } = body;
+  if (!name) return c.json({ error: "name é obrigatório" }, 400);
+
+  const rawKey = `pk_live_${nanoid(32)}`;
+  const hash = await sha256Hex(rawKey);
+  const prefix = rawKey.slice(0, 12);
+  const id = nanoid();
+
+  await db.insert(schema.apiKey).values({
+    id, name, keyHash: hash, keyPrefix: prefix,
+    scopes: JSON.stringify(scopes),
+    userId: u.id,
+    isActive: true,
+    expiresAt: expiresAt ? new Date(expiresAt) : null,
+  });
+
+  await logAction(db, { userId: u.id, userEmail: u.email, action: "CREATE", entity: "api_key", entityId: id, details: `name: ${name}, scopes: ${JSON.stringify(scopes)}`, severity: "INFO" });
+  return c.json({ id, name, key: rawKey, prefix, scopes, message: "Guarde esta chave — não será exibida novamente." }, 201);
+});
+
+app.put("/settings/api-keys/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const body = await c.req.json();
+  await db.update(schema.apiKey).set({
+    name: body.name,
+    scopes: body.scopes ? JSON.stringify(body.scopes) : undefined,
+    isActive: body.isActive,
+    expiresAt: body.expiresAt ? new Date(body.expiresAt) : undefined,
+  }).where(and(eq(schema.apiKey.id, c.req.param("id")), eq(schema.apiKey.userId, u.id)));
+  return c.json({ success: true });
+});
+
+app.delete("/settings/api-keys/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  await db.delete(schema.apiKey).where(and(eq(schema.apiKey.id, c.req.param("id")), eq(schema.apiKey.userId, u.id)));
+  await logAction(db, { userId: u.id, userEmail: u.email, action: "DELETE", entity: "api_key", entityId: c.req.param("id"), severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// API PÚBLICA v1 + SWAGGER UI
+// =========================================================
+
+app.route("/v1", v1);
+app.get("/docs", swaggerUI({ url: "/api/docs/openapi.json" }));
+app.get("/docs/openapi.json", (c) => c.json(openApiSpec));
 
 export default app;
