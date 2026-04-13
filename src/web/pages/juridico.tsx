@@ -1,5 +1,14 @@
 import { useEffect, useState } from "react";
 
+function safeDate(val: unknown): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+  if (typeof val === "string") { const d = new Date(val); return isNaN(d.getTime()) ? null : d; }
+  if (typeof val === "number") { const ms = val > 1e10 ? val : val * 1000; const d = new Date(ms); return isNaN(d.getTime()) ? null : d; }
+  return null;
+}
+const fmtDate = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleDateString("pt-BR") : "—"; };
+
 interface LegalCase {
   id: string;
   electionId: string;
@@ -158,10 +167,10 @@ export default function Juridico() {
                   <td className="font-mono-mil text-[10px] text-green-500">{c.caseNumber ?? "—"}</td>
                   <td className="font-mono-mil text-[10px] text-green-300">{c.courtName ?? "—"}</td>
                   <td className="font-mono-mil text-[10px] text-green-700">
-                    {c.filedAt ? new Date(c.filedAt * 1000).toLocaleDateString("pt-BR") : "—"}
+                    {fmtDate(c.filedAt)}
                   </td>
                   <td className="font-mono-mil text-[10px] text-green-700">
-                    {c.decidedAt ? new Date(c.decidedAt * 1000).toLocaleDateString("pt-BR") : "—"}
+                    {fmtDate(c.decidedAt)}
                   </td>
                   <td>
                     <span className="rank-badge text-[8px]" style={{ color: STATUS_COLORS[c.status], borderColor: STATUS_COLORS[c.status] + "60" }}>

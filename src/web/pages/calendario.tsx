@@ -1,5 +1,15 @@
 import { useEffect, useState } from "react";
 
+const parseDateStr = (str?: string | null): Date | null => {
+  if (!str) return null;
+  const d = new Date(str + "T12:00:00");
+  return isNaN(d.getTime()) ? null : d;
+};
+const fmtDateStr = (str?: string | null) => {
+  const d = parseDateStr(str);
+  return d ? d.toLocaleDateString("pt-BR") : "—";
+};
+
 interface CalendarEvent {
   id: string;
   eventDate: string;
@@ -61,12 +71,12 @@ export default function Calendario() {
 
   const filtered = events
     .filter(e => filterCat === "ALL" || e.category === filterCat)
-    .filter(e => selectedMonth === null || new Date(e.eventDate).getMonth() + 1 === selectedMonth);
+    .filter(e => selectedMonth === null || ( parseDateStr(e.eventDate)?.getMonth() ?? -2) + 1 === selectedMonth);
 
   const groupByMonth = (evts: CalendarEvent[]) => {
     const groups: Record<number, CalendarEvent[]> = {};
     evts.forEach(e => {
-      const month = new Date(e.eventDate).getMonth() + 1;
+      const month = ( parseDateStr(e.eventDate)?.getMonth() ?? -2) + 1;
       if (!groups[month]) groups[month] = [];
       groups[month].push(e);
     });
@@ -114,7 +124,7 @@ export default function Calendario() {
                     <div className="font-mono-mil text-[10px] text-green-400 truncate">{e.title}</div>
                     <div className="flex items-center justify-between mt-1">
                       <span className="font-mono-mil text-[9px] text-green-700">
-                        {new Date(e.eventDate).toLocaleDateString("pt-BR")}
+                        {fmtDateStr(e.eventDate)}
                       </span>
                       <span className={`font-rajdhani font-bold text-xs ${days <= 30 ? "text-red-400" : "text-amber-400"}`}>
                         D-{days}
@@ -195,7 +205,7 @@ export default function Calendario() {
                     <div className="flex items-start gap-3">
                       <div className="text-center flex-shrink-0 w-12">
                         <div className="font-rajdhani font-bold text-xl text-amber-400">
-                          {new Date(event.eventDate).getDate().toString().padStart(2, "0")}
+                          {(parseDateStr(event.eventDate)?.getDate() ?? 0).toString().padStart(2, "0")}
                         </div>
                         {event.isDeadline && (
                           <span className="font-mono-mil text-[8px] text-red-400">PRAZO</span>

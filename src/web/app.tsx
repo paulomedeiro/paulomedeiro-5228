@@ -19,6 +19,9 @@ import Calendario from "./pages/calendario";
 import Juridico from "./pages/juridico";
 import Usuarios from "./pages/usuarios";
 import Logs from "./pages/logs";
+import Modelos from "./pages/modelos";
+import Simulador from "./pages/simulador";
+import Rede from "./pages/rede";
 
 function ProtectedRoute({
   component: Component,
@@ -119,6 +122,15 @@ function App() {
         </Route>
         <Route path="/logs">
           <ProtectedRoute component={Logs} user={user} />
+        </Route>
+        <Route path="/modelos">
+          <ProtectedRoute component={Modelos} user={user} />
+        </Route>
+        <Route path="/simulador">
+          <ProtectedRoute component={Simulador} user={user} />
+        </Route>
+        <Route path="/rede">
+          <ProtectedRoute component={Rede} user={user} />
         </Route>
         <Route>
           <Redirect to="/" />

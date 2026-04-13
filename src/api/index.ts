@@ -936,7 +936,29 @@ app.post("/polls", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANAL
   const body = await c.req.json();
   const u = c.get("user") as schema.User;
   const id = nanoid();
-  await db.insert(schema.pollResearch).values({ id, ...body });
+
+  // Auto-assign electionCycleId if not provided — pick first active cycle
+  let electionCycleId = body.electionCycleId;
+  if (!electionCycleId) {
+    const cycles = await db.select({ id: schema.electionCycle.id })
+      .from(schema.electionCycle)
+      .orderBy(desc(schema.electionCycle.electionYear))
+      .limit(1);
+    if (cycles.length === 0) return c.json({ error: "Nenhum ciclo eleitoral cadastrado" }, 400);
+    electionCycleId = cycles[0].id;
+  }
+
+  const POLL_FIELDS = ["registrationCode","instituteName","contractorName","jurisdictionId","officeId",
+    "electionCycleId","plannedReleaseAt","actualReleaseAt","sampleSize","marginOfError","confidenceLevel",
+    "methodologySummary","status","scenarioType","roundNumber"] as const;
+
+  const safe: Record<string, unknown> = { electionCycleId };
+  for (const k of POLL_FIELDS) if (body[k] !== undefined && body[k] !== "") safe[k] = body[k];
+  // Ensure empty strings for optional FK fields become null
+  if (safe.officeId === "") safe.officeId = null;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await db.insert(schema.pollResearch).values({ id, ...safe } as any);
   await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "poll_research", entityId: id });
   return c.json({ id }, 201);
 });
@@ -956,7 +978,16 @@ app.put("/polls/:id", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "A
   const db = drizzle(c.env.DB, { schema });
   const body = await c.req.json();
   const u = c.get("user") as schema.User;
-  await db.update(schema.pollResearch).set({ ...body, updatedAt: new Date() }).where(eq(schema.pollResearch.id, c.req.param("id")));
+
+  const POLL_FIELDS = ["registrationCode","instituteName","contractorName","jurisdictionId","officeId",
+    "electionCycleId","plannedReleaseAt","actualReleaseAt","sampleSize","marginOfError","confidenceLevel",
+    "methodologySummary","status","scenarioType","roundNumber"] as const;
+
+  const safe: Record<string, unknown> = {};
+  for (const k of POLL_FIELDS) if (body[k] !== undefined) safe[k] = body[k] === "" ? null : body[k];
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await db.update(schema.pollResearch).set({ ...safe, updatedAt: new Date() } as any).where(eq(schema.pollResearch.id, c.req.param("id")));
   await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "poll_research", entityId: c.req.param("id") });
   return c.json({ success: true });
 });
@@ -1209,7 +1240,13 @@ app.post("/scenario-analyses", authenticatedOnly, rolesRequired("SUPERADMIN", "A
   const body = await c.req.json();
   const u = c.get("user") as schema.User;
   const id = nanoid();
-  await db.insert(schema.scenarioAnalysis).values({ id, ...body, createdByUserId: u?.id });
+  const SCENARIO_FIELDS = ["name","description","jurisdictionId","officeId","electionCycleId","status",
+    "totalElectorate","estimatedTurnout","estimatedAbstention","estimatedNullBlank","estimatedValidVotes",
+    "pctMale","pctFemale","pctYouth","pctElderly",
+    "pctFarLeft","pctLeft","pctCenterLeft","pctCenter","pctCenterRight","pctRight","pctFarRight",
+    "pctIdeologicalVote","pctCandidateVote","pctPartyVote"];
+  const safe = Object.fromEntries(SCENARIO_FIELDS.filter(k => k in body && body[k] !== undefined).map(k => [k, body[k]]));
+  await db.insert(schema.scenarioAnalysis).values({ id, ...safe, createdByUserId: u?.id });
   await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "scenario_analysis", entityId: id });
   return c.json({ id }, 201);
 });
@@ -1218,8 +1255,14 @@ app.put("/scenario-analyses/:id", authenticatedOnly, rolesRequired("SUPERADMIN",
   const db = drizzle(c.env.DB, { schema });
   const body = await c.req.json();
   const u = c.get("user") as schema.User;
+  const SCENARIO_FIELDS = ["name","description","jurisdictionId","officeId","electionCycleId","status",
+    "totalElectorate","estimatedTurnout","estimatedAbstention","estimatedNullBlank","estimatedValidVotes",
+    "pctMale","pctFemale","pctYouth","pctElderly",
+    "pctFarLeft","pctLeft","pctCenterLeft","pctCenter","pctCenterRight","pctRight","pctFarRight",
+    "pctIdeologicalVote","pctCandidateVote","pctPartyVote"];
+  const safe = Object.fromEntries(SCENARIO_FIELDS.filter(k => k in body && body[k] !== undefined).map(k => [k, body[k]]));
   await db.update(schema.scenarioAnalysis)
-    .set({ ...body, updatedAt: new Date() })
+    .set({ ...safe, updatedAt: new Date() })
     .where(eq(schema.scenarioAnalysis.id, c.req.param("id")));
   await logAction(db, { userId: u?.id, userEmail: u?.email, action: "UPDATE", entity: "scenario_analysis", entityId: c.req.param("id") });
   return c.json({ success: true });
@@ -2712,7 +2755,1071 @@ app.post("/seed", async (c) => {
     await db.insert(schema.municipalityProfile).values(ra).onConflictDoNothing();
   }
 
-  return c.json({ message: "Seed executado com sucesso!", entities: { cycles: 1, elections: 4, parties: 8, persons: 8, candidacies: 5, polls: 4, scenarios: 9, scenarioCandidates: 22, indicatorTypes: 10, indicatorValues: 39, calendarEvents: 16, alerts: 3, fakeNews: 5, fnMedia: 6, fnEntities: 8, fnCandidates: 3, munProfiles: 6, dfRaProfiles: 5, politicians: 4, socialMedia: 5, electionHistory: 8 } });
+  // ── Seed document templates ───────────────────────────────────────────────
+  const defaultTemplates = [
+    {
+      id: "dt1",
+      title: "Representação por Propaganda Eleitoral Irregular c/c Tutela de Urgência",
+      category: "FAKE_NEWS" as const,
+      description: "Representação com pedido de tutela de urgência para remoção de conteúdo de propaganda eleitoral irregular.",
+      content: `# Representação por Propaganda Eleitoral Irregular c/c Tutela de Urgência para Remoção de Conteúdo
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL DA COMARCA DE {{COMARCA}}, ESTADO DE {{ESTADO}}**
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Representante:** {{NOME_PARTIDO_OU_CANDIDATO}}, {{QUALIFICACAO}}, inscrito(a) no CNPJ/CPF sob o nº {{CNPJ_CPF}}, com sede/domicílio em {{ENDERECO}}, representado(a) por seu(sua) advogado(a) {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}.
+
+**Representado:** {{NOME_REPRESENTADO}}, {{QUALIFICACAO_REPRESENTADO}}.
+
+---
+
+## DOS FATOS
+
+Em {{DATA_DOS_FATOS}}, o(a) representado(a) veiculou, por meio de {{PLATAFORMA}} (URL: {{URL_CONTEUDO}}), propaganda eleitoral irregular consistente em {{DESCRICAO_DO_CONTEUDO}}, em manifesta violação ao disposto nos arts. 36 e 37 da Lei nº 9.504/1997 e art. 242 do Código Eleitoral.
+
+O conteúdo em questão encontra-se disponível para acesso público e continua causando dano ao(à) representante, motivo pelo qual se faz necessária a concessão imediata de tutela de urgência para sua remoção.
+
+---
+
+## DO DIREITO
+
+Nos termos do art. 36, § 3º, da Lei nº 9.504/1997, constitui propaganda eleitoral irregular a veiculação de material sem o devido registro prévio na Justiça Eleitoral. O art. 74 da mesma lei prevê a aplicação de multa e a retirada do material irregular.
+
+O art. 300 do CPC, aplicado subsidiariamente, autoriza a concessão de tutela de urgência quando há elementos que evidenciem a probabilidade do direito e o perigo de dano ou o risco ao resultado útil do processo.
+
+---
+
+## DO PEDIDO
+
+Ante o exposto, requer:
+
+1. A concessão de **tutela de urgência** determinando a remoção imediata do conteúdo disponível em {{URL_CONTEUDO}}, sob pena de multa diária de R$ {{VALOR_MULTA}};
+2. A notificação do(a) representado(a) para apresentar defesa no prazo legal;
+3. Ao final, a procedência da representação com a aplicação das sanções previstas nos arts. 36 e 37 da Lei nº 9.504/1997.
+
+---
+
+**Dá-se à causa o valor de R$ {{VALOR_CAUSA}}.**
+
+Termos em que,
+Pede deferimento.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["propaganda","urgência","remoção","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt2",
+      title: "Pedido de Direito de Resposta c/c Remoção de Conteúdo Ofensivo",
+      category: "FAKE_NEWS" as const,
+      description: "Pedido de direito de resposta com cumulação de pedido de remoção de conteúdo ofensivo à honra do candidato.",
+      content: `# Pedido de Direito de Resposta c/c Remoção do Conteúdo Ofensivo
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL**
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Requerente:** {{NOME_CANDIDATO}}, candidato(a) ao cargo de {{CARGO}} pelo partido {{PARTIDO}}, representado(a) pelo(a) advogado(a) {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}.
+
+**Requerido:** {{NOME_VEICULO_OU_PESSOA}}, responsável pelo conteúdo veiculado em {{PLATAFORMA}}.
+
+---
+
+## DOS FATOS
+
+Em {{DATA}}, o(a) requerido(a) publicou em {{PLATAFORMA}} (URL: {{URL_CONTEUDO}}) conteúdo com as seguintes afirmações: *"{{TRANSCRICAO_DO_CONTEUDO}}"*, as quais são inverídicas e causaram grave dano à honra e imagem do(a) requerente, afetando diretamente sua campanha eleitoral.
+
+---
+
+## DO DIREITO
+
+O direito de resposta está assegurado pelo art. 58 da Lei nº 9.504/1997, que garante ao candidato ofendido em programa eleitoral, inclusive na internet, o direito de resposta proporcional ao agravo sofrido.
+
+A remoção do conteúdo ofensivo é cabível com fundamento no art. 58, § 3º, da Lei nº 9.504/1997 e no art. 19 do Marco Civil da Internet (Lei nº 12.965/2014).
+
+---
+
+## DO PEDIDO
+
+1. A concessão de **direito de resposta** com publicação no mesmo espaço e formato em que veiculada a ofensa, pelo prazo mínimo de {{PRAZO}} horas;
+2. A **remoção imediata** do conteúdo ofensivo disponível em {{URL_CONTEUDO}};
+3. A notificação do(a) requerido(a) para cumprimento imediato, sob pena de multa diária de R$ {{VALOR_MULTA}}.
+
+**Valor da causa: R$ {{VALOR_CAUSA}}.**
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["direito de resposta","conteúdo ofensivo","honra","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt3",
+      title: "Representação por Propaganda Eleitoral Antecipada Negativa",
+      category: "FAKE_NEWS" as const,
+      description: "Representação por veiculação de propaganda eleitoral negativa fora do período permitido pela legislação.",
+      content: `# Representação por Propaganda Eleitoral Antecipada Negativa
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL**
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Representante:** {{NOME_PARTIDO_OU_CANDIDATO}}, representado(a) por {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}.
+
+**Representado:** {{NOME_REPRESENTADO}}.
+
+---
+
+## DOS FATOS
+
+No período anterior ao início da propaganda eleitoral permitida ({{DATA_INICIO_PERIODO_LEGAL}}), o(a) representado(a) veiculou, por meio de {{PLATAFORMA}}, material de caráter eleitoral negativo contra o(a) candidato(a) {{NOME_CANDIDATO}}, com o seguinte conteúdo: *"{{DESCRICAO_CONTEUDO}}"*.
+
+A conduta configura propaganda eleitoral antecipada negativa, vedada pelo art. 36-A da Lei nº 9.504/1997, por ter como propósito explícito denegrir a imagem do(a) adversário(a) político(a).
+
+---
+
+## DO DIREITO
+
+O art. 36-A da Lei nº 9.504/1997 veda a realização de propaganda eleitoral antes do período estabelecido, especialmente quando se tratar de propaganda negativa. O § 1º prevê multa no valor de R$ 5.000,00 a R$ 25.000,00 ou equivalente ao custo da propaganda irregular.
+
+---
+
+## DO PEDIDO
+
+1. A procedência da representação com aplicação de multa nos termos do art. 36-A, § 1º, da Lei nº 9.504/1997;
+2. A determinação de cessação imediata da propaganda irregular;
+3. A remoção do conteúdo veiculado nas plataformas digitais.
+
+**Valor da causa: R$ {{VALOR_CAUSA}}.**
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["propaganda antecipada","negativa","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt4",
+      title: "Representação por Desinformação Eleitoral, IA ou Deepfake",
+      category: "FAKE_NEWS" as const,
+      description: "Representação específica para casos de uso de inteligência artificial ou deepfake para desinformação eleitoral.",
+      content: `# Representação por Desinformação Eleitoral com uso de Inteligência Artificial ou Deepfake
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL**
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Representante:** {{NOME_PARTIDO_OU_CANDIDATO}}, representado(a) por {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}.
+
+**Representado:** {{NOME_REPRESENTADO}}.
+
+---
+
+## DOS FATOS
+
+Em {{DATA}}, o(a) representado(a) disseminou, por meio de {{PLATAFORMA}}, conteúdo gerado ou manipulado por inteligência artificial (deepfake/áudio/imagem/vídeo sintético) atribuindo falsamente ao(à) candidato(a) {{NOME_CANDIDATO}} as seguintes declarações ou imagens: *"{{DESCRICAO_CONTEUDO}}"*.
+
+O conteúdo foi gerado artificialmente, conforme laudo técnico em anexo (Documento {{NUM_DOCUMENTO}}), e nunca foi produzido pelo(a) representante, configurando grave desinformação eleitoral capaz de comprometer a higidez do processo democrático.
+
+---
+
+## DO DIREITO
+
+A Resolução TSE nº 23.732/2024 disciplina o uso de inteligência artificial na propaganda eleitoral e veda expressamente a utilização de tecnologias de síntese de mídia (deepfake) para criar conteúdo falso atribuído a candidatos. O art. 326-A do Código Eleitoral prevê punição pela divulgação de fatos sabidamente inverídicos.
+
+---
+
+## DO PEDIDO
+
+1. A concessão de tutela de urgência para **remoção imediata** do conteúdo sintético/deepfake disponível em {{URL_CONTEUDO}};
+2. A procedência da representação com aplicação das penalidades previstas na Res. TSE nº 23.732/2024 e art. 326-A do CE;
+3. O encaminhamento ao Ministério Público Eleitoral para apuração de responsabilidade criminal.
+
+**Valor da causa: R$ {{VALOR_CAUSA}}.**
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["deepfake","IA","desinformação","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt5",
+      title: "Pedido de Suspensão Temporária de Perfil ou Conta",
+      category: "FAKE_NEWS" as const,
+      description: "Pedido de suspensão temporária de perfil ou conta em redes sociais que veicule conteúdo eleitoral irregular.",
+      content: `# Pedido de Suspensão Temporária de Perfil ou Conta em Rede Social
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL**
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Requerente:** {{NOME_PARTIDO_OU_CANDIDATO}}, representado(a) por {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}.
+
+**Plataforma:** {{NOME_PLATAFORMA}} ({{URL_PLATAFORMA}}).
+
+**Titular da conta:** {{NOME_TITULAR_CONTA}} — perfil: {{URL_PERFIL}}.
+
+---
+
+## DOS FATOS
+
+O perfil identificado como {{URL_PERFIL}} tem sistematicamente veiculado conteúdo eleitoral irregular, incluindo: {{LISTA_DE_CONTEUDOS}}.
+
+A persistência na conduta, mesmo após notificação extrajudicial em {{DATA_NOTIFICACAO}}, demonstra que a simples remoção de posts individuais é medida insuficiente para cessar os danos, sendo necessária a suspensão temporária da conta.
+
+---
+
+## DO DIREITO
+
+O art. 22 da Lei nº 12.965/2014 (Marco Civil da Internet) e o art. 58-B da Lei nº 9.504/1997 autorizam a Justiça Eleitoral a determinar a suspensão de contas ou perfis que reiteradamente descumpram ordens de remoção de conteúdo eleitoral irregular.
+
+---
+
+## DO PEDIDO
+
+1. A **suspensão temporária** do perfil {{URL_PERFIL}} pelo prazo de {{PRAZO_SUSPENSAO}} dias;
+2. A notificação da plataforma {{NOME_PLATAFORMA}} para cumprimento em {{PRAZO_CUMPRIMENTO}} horas, sob pena de multa diária de R$ {{VALOR_MULTA}};
+3. Subsidiariamente, a remoção de todos os conteúdos identificados no rol em anexo.
+
+**Valor da causa: R$ {{VALOR_CAUSA}}.**
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["suspensão","perfil","rede social","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt6",
+      title: "Petições Incidentais — Modelos Úteis no Mesmo Processo",
+      category: "FAKE_NEWS" as const,
+      description: "Conjunto de petições incidentais para uso em processos eleitorais já em andamento.",
+      content: `# Petições Incidentais Úteis no Mesmo Processo
+
+---
+
+## MODELO 1 — Juntada de Novos Documentos
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL**
+
+{{NOME_ADVOGADO}}, nos autos do processo nº {{NUMERO_PROCESSO}}, vem respeitosamente requerer a juntada dos documentos em anexo ({{DESCRICAO_DOCUMENTOS}}), os quais são relevantes para a instrução do feito por {{MOTIVO}}.
+
+Pede deferimento.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}
+
+---
+
+## MODELO 2 — Informação sobre Descumprimento de Ordem
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL**
+
+Nos autos do processo nº {{NUMERO_PROCESSO}}, o(a) representante vem informar que, decorrido o prazo fixado na decisão de {{DATA_DECISAO}}, o conteúdo disponível em {{URL_CONTEUDO}} **não foi removido**, permanecendo acessível ao público, conforme print em anexo datado de {{DATA_PRINT}}.
+
+Diante do descumprimento, requer:
+1. A aplicação imediata da multa fixada;
+2. A majoração da multa diária para R$ {{NOVO_VALOR_MULTA}};
+3. Comunicação ao Ministério Público para apuração de crime de desobediência.
+
+Pede deferimento.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}
+
+---
+
+## MODELO 3 — Pedido de Extensão da Tutela
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL**
+
+Nos autos do processo nº {{NUMERO_PROCESSO}}, identificou-se que o mesmo conteúdo foi replicado nas seguintes URLs: {{LISTA_URLS}}. Requer-se a extensão da tutela de urgência já deferida a estas novas URLs, pelos mesmos fundamentos.
+
+Pede deferimento.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["incidental","juntada","descumprimento","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt7",
+      title: "Contrato de Prestação de Serviços — Militância",
+      category: "MILITANCIA" as const,
+      description: "Contrato padrão de prestação de serviços para coordenadores e militantes de campanha.",
+      content: `# Contrato de Prestação de Serviços
+
+**CONTRATANTE:** {{NOME_CONTRATANTE}}, {{QUALIFICACAO_CONTRATANTE}}, inscrito(a) no CPF/CNPJ sob o nº {{CPF_CNPJ_CONTRATANTE}}, com domicílio em {{ENDERECO_CONTRATANTE}}.
+
+**CONTRATADO(A):** {{NOME_CONTRATADO}}, {{NACIONALIDADE}}, {{ESTADO_CIVIL}}, portador(a) do RG nº {{RG}} e CPF nº {{CPF_CONTRATADO}}, residente e domiciliado(a) em {{ENDERECO_CONTRATADO}}.
+
+---
+
+## CLÁUSULA 1ª — DO OBJETO
+
+O(A) CONTRATADO(A) prestará ao CONTRATANTE os seguintes serviços: {{DESCRICAO_SERVICOS}}, no âmbito da campanha eleitoral para o cargo de {{CARGO}} nas eleições de {{ANO_ELEICAO}}.
+
+## CLÁUSULA 2ª — DO PRAZO
+
+O presente contrato terá vigência de {{DATA_INICIO}} a {{DATA_FIM}}, podendo ser prorrogado mediante aditivo escrito.
+
+## CLÁUSULA 3ª — DA REMUNERAÇÃO
+
+Pela prestação dos serviços, o CONTRATANTE pagará ao(à) CONTRATADO(A) o valor mensal de **R$ {{VALOR_MENSAL}}**, a ser depositado até o dia {{DIA_PAGAMENTO}} de cada mês na conta corrente nº {{CONTA}}, agência {{AGENCIA}}, banco {{BANCO}}.
+
+## CLÁUSULA 4ª — DAS OBRIGAÇÕES DO(A) CONTRATADO(A)
+
+- Executar os serviços com dedicação e boa-fé;
+- Manter sigilo sobre informações estratégicas da campanha;
+- Apresentar relatório quinzenal de atividades;
+- Cumprir as normas da legislação eleitoral vigente.
+
+## CLÁUSULA 5ª — DA RESCISÃO
+
+O contrato poderá ser rescindido por qualquer das partes mediante aviso prévio de {{PRAZO_AVISO}} dias, ou imediatamente em caso de justa causa.
+
+## CLÁUSULA 6ª — DO FORO
+
+Fica eleito o foro da comarca de {{COMARCA}} para dirimir eventuais litígios.
+
+E por estarem justos e contratados, assinam o presente instrumento em duas vias.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________                    _____________________________
+CONTRATANTE                                      CONTRATADO(A)
+{{NOME_CONTRATANTE}}                             {{NOME_CONTRATADO}}
+
+**Testemunhas:**
+
+_____________________________                    _____________________________
+Nome: {{TESTEMUNHA_1}}                           Nome: {{TESTEMUNHA_2}}
+CPF: {{CPF_TEST_1}}                              CPF: {{CPF_TEST_2}}
+`,
+      tags: '["contrato","prestação de serviços","militância","campanha"]',
+      isDefault: true,
+    },
+    {
+      id: "dt8",
+      title: "Comprovante de Execução Efetiva do Serviço",
+      category: "MILITANCIA" as const,
+      description: "Formulário de comprovação da execução efetiva de serviços prestados por militantes e coordenadores.",
+      content: `# Comprovante de Execução Efetiva do Serviço
+
+**Nº do Comprovante:** {{NUM_COMPROVANTE}}
+**Referência:** {{MES_ANO}}
+
+---
+
+## DADOS DO PRESTADOR
+
+| Campo | Valor |
+|-------|-------|
+| Nome | {{NOME_PRESTADOR}} |
+| CPF | {{CPF_PRESTADOR}} |
+| Função | {{FUNCAO}} |
+| Zona / Bairro | {{ZONA_BAIRRO}} |
+| Responsável | {{NOME_COORDENADOR}} |
+
+---
+
+## SERVIÇOS EXECUTADOS NO PERÍODO
+
+| Data | Atividade | Local | Horas | Observações |
+|------|-----------|-------|-------|-------------|
+| {{DATA_1}} | {{ATIVIDADE_1}} | {{LOCAL_1}} | {{HORAS_1}} | {{OBS_1}} |
+| {{DATA_2}} | {{ATIVIDADE_2}} | {{LOCAL_2}} | {{HORAS_2}} | {{OBS_2}} |
+| {{DATA_3}} | {{ATIVIDADE_3}} | {{LOCAL_3}} | {{HORAS_3}} | {{OBS_3}} |
+
+**Total de horas no período:** {{TOTAL_HORAS}}
+
+---
+
+## RESULTADOS ALCANÇADOS
+
+{{DESCRICAO_RESULTADOS}}
+
+---
+
+## MATERIAIS UTILIZADOS / DISTRIBUÍDOS
+
+| Item | Quantidade |
+|------|-----------|
+| {{MATERIAL_1}} | {{QTD_1}} |
+| {{MATERIAL_2}} | {{QTD_2}} |
+
+---
+
+## DECLARAÇÃO
+
+Declaro que os serviços acima descritos foram efetivamente prestados no período de {{DATA_INICIO}} a {{DATA_FIM}}, conforme contrato nº {{NUM_CONTRATO}}.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________                    _____________________________
+Prestador(a) de Serviços                         Coordenador(a) Responsável
+{{NOME_PRESTADOR}}                               {{NOME_COORDENADOR}}
+CPF: {{CPF_PRESTADOR}}                           CPF: {{CPF_COORDENADOR}}
+`,
+      tags: '["comprovante","execução","serviços","militância"]',
+      isDefault: true,
+    },
+    {
+      id: "dt9",
+      title: "Ficha de Execução do Serviço",
+      category: "MILITANCIA" as const,
+      description: "Ficha de registro e acompanhamento da execução de atividades de militância por período.",
+      content: `# Ficha de Execução do Serviço
+
+**Campanha:** {{NOME_CANDIDATO}} — {{CARGO}} {{ANO_ELEICAO}}
+**Coordenadoria:** {{NOME_COORDENADORIA}}
+**Período:** {{DATA_INICIO}} a {{DATA_FIM}}
+
+---
+
+## IDENTIFICAÇÃO DO MILITANTE
+
+**Nome:** {{NOME_MILITANTE}}
+**CPF:** {{CPF_MILITANTE}}
+**Telefone:** {{TELEFONE}}
+**E-mail:** {{EMAIL}}
+**Zona Eleitoral:** {{ZONA_ELEITORAL}}
+**Seção(ões) de Atuação:** {{SECOES}}
+**Bairro(s) de Atuação:** {{BAIRROS}}
+
+---
+
+## ATIVIDADES PROGRAMADAS × EXECUTADAS
+
+| Semana | Atividade Programada | Meta | Realizado | % |
+|--------|---------------------|------|-----------|---|
+| Sem. 1 | {{ATIVIDADE_SEM_1}} | {{META_SEM_1}} | {{REALIZ_SEM_1}} | {{PCT_SEM_1}} |
+| Sem. 2 | {{ATIVIDADE_SEM_2}} | {{META_SEM_2}} | {{REALIZ_SEM_2}} | {{PCT_SEM_2}} |
+| Sem. 3 | {{ATIVIDADE_SEM_3}} | {{META_SEM_3}} | {{REALIZ_SEM_3}} | {{PCT_SEM_3}} |
+| Sem. 4 | {{ATIVIDADE_SEM_4}} | {{META_SEM_4}} | {{REALIZ_SEM_4}} | {{PCT_SEM_4}} |
+
+---
+
+## INDICADORES DE DESEMPENHO
+
+- **Eleitores abordados:** {{NUM_ELEITORES}}
+- **Materiais distribuídos:** {{NUM_MATERIAIS}}
+- **Eventos apoiados:** {{NUM_EVENTOS}}
+- **Novos apoiadores cadastrados:** {{NUM_APOIADORES}}
+
+---
+
+## OCORRÊNCIAS E OBSERVAÇÕES
+
+{{DESCRICAO_OCORRENCIAS}}
+
+---
+
+## AVALIAÇÃO DO COORDENADOR
+
+**Nota (1-5):** {{NOTA_AVALIACAO}}
+
+**Comentários:** {{COMENTARIOS_COORD}}
+
+---
+
+**Data de preenchimento:** {{DATA_PREENCHIMENTO}}
+
+_____________________________                    _____________________________
+Militante                                        Coordenador(a)
+{{NOME_MILITANTE}}                               {{NOME_COORDENADOR}}
+`,
+      tags: '["ficha","execução","militância","acompanhamento"]',
+      isDefault: true,
+    },
+    // ── JURÍDICO ────────────────────────────────────────────────────────────
+    {
+      id: "dt10",
+      title: "AIRC — Petição Inicial de Impugnação de Registro de Candidatura",
+      category: "JURIDICO" as const,
+      description: "Petição inicial de Ação de Impugnação de Registro de Candidatura com fundamento na LC 64/90 e Lei 9.504/97.",
+      content: `# Ação de Impugnação de Registro de Candidatura — AIRC
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL DA COMARCA DE {{COMARCA}}, ESTADO DE {{ESTADO}}**
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Requerente:** {{NOME_REQUERENTE}}, {{QUALIFICACAO_REQUERENTE}}, inscrito(a) no CPF/CNPJ sob o nº {{CPF_CNPJ}}, com domicílio em {{ENDERECO}}, representado(a) por seu(sua) advogado(a) {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}, com escritório em {{ENDERECO_ADVOGADO}}.
+
+**Requerido(a):** {{NOME_CANDIDATO}}, candidato(a) ao cargo de **{{CARGO}}** nas eleições de {{ANO_ELEICAO}}, filiado(a) ao partido {{PARTIDO}}, com domicílio eleitoral em {{MUNICIPIO}}.
+
+---
+
+## DOS FATOS
+
+O(A) requerido(a) requereu, em {{DATA_REQUERIMENTO}}, o registro de sua candidatura ao cargo de {{CARGO}} junto a este r. Juízo. Ocorre que {{DESCRICAO_FATOS}}, circunstância que configura causa de inelegibilidade/irregularidade, conforme se demonstrará.
+
+{{DESCRICAO_DETALHADA_FATOS}}
+
+Os documentos que comprovam as alegações estão acostados aos autos como Documentos {{NUMEROS_DOCUMENTOS}}.
+
+---
+
+## DO DIREITO
+
+### Da Inelegibilidade / Irregularidade
+
+{{FUNDAMENTO_LEGAL_ESPECIFICO}}
+
+Nos termos do art. {{ARTIGO}} da {{DIPLOMA_LEGAL}}, é inelegível o(a) candidato(a) que {{CAUSA_INELEGIBILIDADE}}.
+
+A jurisprudência do Tribunal Superior Eleitoral é pacífica no sentido de que:
+
+> *"{{JURISPRUDENCIA_TSE}}"* (TSE, {{REFERENCIA_ACORDAO}})
+
+### Da Legitimidade Ativa
+
+O(A) requerente possui legitimidade ativa para propor a presente ação com fundamento no art. 3º, caput, da Lei Complementar nº 64/1990, que confere tal prerrogativa a qualquer partido político, coligação, candidato ou Ministério Público Eleitoral.
+
+### Do Prazo
+
+A presente ação é tempestiva, tendo em vista que o prazo de **5 (cinco) dias** após a publicação do edital de candidatos (art. 3º, § 1º, da LC 64/90) tem como termo inicial {{DATA_INICIO_PRAZO}} e final {{DATA_FIM_PRAZO}}, sendo esta petição protocolada em {{DATA_PROTOCOLO}}.
+
+---
+
+## DA TUTELA DE URGÊNCIA (SE APLICÁVEL)
+
+Presentes os requisitos do art. 300 do CPC, requer-se, em caráter de urgência, a **suspensão preventiva** do registro do(a) requerido(a) até o julgamento final da presente ação, ante o risco de dano irreversível consistente em {{RISCO_DANO}}.
+
+---
+
+## DO PEDIDO
+
+Ante o exposto, requer:
+
+1. O **cancelamento/indeferimento do registro** de candidatura do(a) requerido(a) ao cargo de {{CARGO}}, com fundamento no art. {{ARTIGO_PEDIDO}} da {{DIPLOMA_LEGAL_PEDIDO}};
+2. A notificação do(a) requerido(a) para apresentar contestação no prazo de 5 (cinco) dias (art. 4º da LC 64/90);
+3. A intimação do Ministério Público Eleitoral para atuar como fiscal da lei;
+4. Ao final, a **procedência** da presente ação, com o consequente indeferimento do registro de candidatura.
+
+**Dá-se à causa o valor de R$ {{VALOR_CAUSA}}.**
+
+Termos em que,
+Pede deferimento.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["airc","impugnação","registro","candidatura","juridico","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt11",
+      title: "AIJE — Petição Inicial de Investigação Judicial Eleitoral",
+      category: "JURIDICO" as const,
+      description: "Petição inicial de Ação de Investigação Judicial Eleitoral por abuso de poder econômico ou político (art. 22 da LC 64/90).",
+      content: `# Ação de Investigação Judicial Eleitoral — AIJE
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL DA COMARCA DE {{COMARCA}}, ESTADO DE {{ESTADO}}**
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Requerente:** {{NOME_REQUERENTE}}, {{QUALIFICACAO_REQUERENTE}}, representado(a) por {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}.
+
+**Requerido(a):** {{NOME_INVESTIGADO}}, candidato(a)/titular do cargo de {{CARGO}}, filiado(a) ao partido {{PARTIDO}}, com domicílio eleitoral em {{MUNICIPIO}}.
+
+*(Incluir demais requeridos, se houver: cabos eleitorais, empresas, partidos)*
+
+---
+
+## DOS FATOS
+
+No período eleitoral compreendido entre {{DATA_INICIO_PERIODO}} e {{DATA_FIM_PERIODO}}, o(a) requerido(a) praticou as seguintes condutas configuradoras de **{{TIPO_ABUSO}}**:
+
+### 1. {{TITULO_FATO_1}}
+{{DESCRICAO_FATO_1}}
+
+Prova: {{PROVA_1}}
+
+### 2. {{TITULO_FATO_2}}
+{{DESCRICAO_FATO_2}}
+
+Prova: {{PROVA_2}}
+
+### 3. {{TITULO_FATO_3}} *(se houver)*
+{{DESCRICAO_FATO_3}}
+
+---
+
+## DO DIREITO
+
+### Do Abuso de Poder
+
+O art. 22 da Lei Complementar nº 64/1990 prevê que qualquer partido político, coligação ou candidato poderá representar à Justiça Eleitoral relativamente à **ocorrência de abuso do poder econômico ou político**, desvio ou abuso do poder de autoridade, em desfavor da liberdade do voto.
+
+O Tribunal Superior Eleitoral consolidou o entendimento de que configura abuso de poder {{JURISPRUDENCIA_ABUSO}}.
+
+*(TSE, Ac. nº {{NUMERO_ACORDAO}}, Rel. Min. {{RELATOR}}, {{DATA_ACORDAO}})*
+
+### Da Gravidade e Potencialidade
+
+As condutas descritas têm **gravidade e potencialidade** de desequilíbrio do pleito, nos termos do art. 22, XVI, da LC 64/90, uma vez que {{JUSTIFICATIVA_GRAVIDADE}}.
+
+### Do Valor Envolvido
+
+Estima-se que o valor dos recursos irregularmente utilizados/desviados seja de aproximadamente **R$ {{VALOR_ESTIMADO}}**, conforme {{FONTE_DO_VALOR}}.
+
+---
+
+## DAS PROVAS
+
+Requer-se a produção das seguintes provas:
+
+- Documental: documentos acostados (Docs. {{LISTA_DOCUMENTOS}});
+- Testemunhal: {{NOME_TESTEMUNHA_1}}, {{QUALIFICACAO_TEST_1}}; {{NOME_TESTEMUNHA_2}}, {{QUALIFICACAO_TEST_2}};
+- Pericial: {{TIPO_PERICIA}}, para {{FINALIDADE_PERICIA}};
+- Diligências: requisição de {{DILIGENCIAS_REQUERIDAS}}.
+
+---
+
+## DO PEDIDO
+
+Ante o exposto, requer:
+
+1. O recebimento e processamento da presente representação, na forma do art. 22 da LC 64/90;
+2. A notificação do(a) requerido(a) para apresentar defesa no prazo de 5 (cinco) dias;
+3. A oitiva das testemunhas arroladas;
+4. A expedição de ofícios para {{ORGAOS_OFFICIOS}};
+5. Ao final, a **procedência** da ação, com:
+   - a) Cassação do registro ou diploma do(a) requerido(a);
+   - b) Declaração de inelegibilidade pelo prazo de 8 (oito) anos, nos termos do art. 22, XIV, da LC 64/90;
+   - c) Aplicação de multa no valor de {{VALOR_MULTA}};
+   - d) Remessa de cópia ao Ministério Público para apuração de eventuais ilícitos penais.
+
+**Dá-se à causa o valor de R$ {{VALOR_CAUSA}}.**
+
+Termos em que,
+Pede deferimento.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["aije","investigação","abuso de poder","cassação","juridico","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt12",
+      title: "AIME — Petição Inicial de Impugnação de Mandato Eletivo",
+      category: "JURIDICO" as const,
+      description: "Petição inicial de Ação de Impugnação de Mandato Eletivo com fundamento no art. 14, §10, da CF e art. 262 do Código Eleitoral.",
+      content: `# Ação de Impugnação de Mandato Eletivo — AIME
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL DA COMARCA DE {{COMARCA}}, ESTADO DE {{ESTADO}}**
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Requerente:** {{NOME_REQUERENTE}}, {{QUALIFICACAO_REQUERENTE}}, representado(a) por {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}.
+
+**Requerido(a):** {{NOME_DIPLOMADO}}, diplomado(a) ao cargo de **{{CARGO}}** nas eleições de {{ANO_ELEICAO}}, filiado(a) ao partido {{PARTIDO}}, atualmente exercendo o mandato eletivo objeto da presente impugnação.
+
+---
+
+## DA TEMPESTIVIDADE
+
+A presente ação é proposta dentro do prazo de **15 (quinze) dias** contados da diplomação do(a) requerido(a), ocorrida em **{{DATA_DIPLOMACAO}}**, sendo o prazo fatal **{{DATA_PRAZO_FINAL}}**, e o protocolo desta petição em **{{DATA_PROTOCOLO}}**. Art. 14, § 10, da Constituição Federal.
+
+---
+
+## DOS FATOS
+
+O(A) requerido(a), após eleito(a) e antes de sua diplomação, praticou os seguintes atos ilícitos que comprometeram a normalidade e a legitimidade do pleito:
+
+### Fato 1 — {{TITULO_FATO_1}}
+{{DESCRICAO_FATO_1}}
+
+*Documentos comprobatórios: {{DOCS_FATO_1}}*
+
+### Fato 2 — {{TITULO_FATO_2}}
+{{DESCRICAO_FATO_2}}
+
+*Documentos comprobatórios: {{DOCS_FATO_2}}*
+
+### Fato 3 — {{TITULO_FATO_3}} *(se aplicável)*
+{{DESCRICAO_FATO_3}}
+
+---
+
+## DO DIREITO
+
+### Do Fundamento Constitucional
+
+O art. 14, § 10, da Constituição Federal estabelece que *"o mandato eletivo poderá ser impugnado ante a Justiça Eleitoral no prazo de quinze dias contados da diplomação, instruída a ação com provas de abuso do poder econômico, corrupção ou fraude"*.
+
+O art. 262 do Código Eleitoral prevê o recurso contra a expedição do diploma nas hipóteses de {{HIPOTESES_LEGAIS}}.
+
+### Da Corrupção Eleitoral / Abuso de Poder
+
+Nos termos do art. 299 do Código Eleitoral, configura corrupção eleitoral a conduta de {{DESCRICAO_JURIDICA_CONDUTA}}.
+
+O TSE firmou o entendimento de que *"{{JURISPRUDENCIA_AIME}}"* (TSE, Ac. {{REFERENCIA_TSE}}).
+
+### Da Gravidade
+
+As condutas narradas têm gravidade e potencialidade suficientes para influir no resultado da eleição, pois {{JUSTIFICATIVA_INFLUENCIA}}, resultando em {{RESULTADO_ESTIMADO}} votos a favor do(a) requerido(a).
+
+---
+
+## DAS PROVAS
+
+- **Documental:** documentos acostados (Docs. {{LISTA_DOCS}});
+- **Testemunhal:** rol de testemunhas em anexo;
+- **Pericial:** {{TIPO_PERICIA}};
+- **Diligências:** requisição de {{DILIGENCIAS}}.
+
+---
+
+## DO PEDIDO
+
+Diante do exposto, requer:
+
+1. O recebimento e processamento da presente ação, com a notificação do(a) requerido(a) para apresentar contestação no prazo legal;
+2. A intimação do Ministério Público Eleitoral;
+3. A produção de todas as provas requeridas;
+4. Ao final, a **procedência** da ação, com:
+   - a) **Cassação do mandato eletivo** do(a) requerido(a) ao cargo de {{CARGO}};
+   - b) Declaração de inelegibilidade pelo prazo de 8 (oito) anos;
+   - c) Comunicação ao Tribunal Regional Eleitoral para providências cabíveis.
+
+**Dá-se à causa o valor de R$ {{VALOR_CAUSA}}.**
+
+Termos em que,
+Pede deferimento.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["aime","impugnação","mandato","cassação","juridico","eleitoral"]',
+      isDefault: true,
+    },
+    {
+      id: "dt13",
+      title: "Contestação/Resposta em Ação Eleitoral",
+      category: "JURIDICO" as const,
+      description: "Modelo genérico de contestação para uso em AIRC, AIJE e AIME, com preliminares e mérito.",
+      content: `# Contestação
+
+**EXCELENTÍSSIMO(A) SENHOR(A) JUIZ(A) ELEITORAL DA {{ZONA_ELEITORAL}} ZONA ELEITORAL**
+
+**Autos nº:** {{NUMERO_PROCESSO}}
+**Ação:** {{TIPO_ACAO}} (AIRC / AIJE / AIME)
+
+---
+
+## IDENTIFICAÇÃO DAS PARTES
+
+**Requerido(a)/Contestante:** {{NOME_REQUERIDO}}, já qualificado(a) nos autos, representado(a) por {{NOME_ADVOGADO}}, OAB/{{ESTADO}} nº {{OAB}}.
+
+**Requerente:** {{NOME_REQUERENTE}}, já qualificado(a) nos autos.
+
+---
+
+## TEMPESTIVIDADE
+
+A presente contestação é tempestiva, tendo sido o(a) requerido(a) notificado(a) em **{{DATA_NOTIFICACAO}}** e o prazo legal de {{PRAZO_LEGAL}} dias expirando em **{{DATA_FIM_PRAZO}}**, sendo esta petição protocolada em **{{DATA_PROTOCOLO}}**.
+
+---
+
+## I — DAS PRELIMINARES
+
+### 1.1 Da Ilegitimidade Ativa *(se aplicável)*
+O(A) requerente não possui legitimidade ativa para propor a presente ação, pois {{MOTIVO_ILEGITIMIDADE}}, não se enquadrando nas hipóteses do art. {{ARTIGO_LEGITIMIDADE}} da {{DIPLOMA_LEGAL}}.
+
+### 1.2 Da Inépcia da Petição Inicial *(se aplicável)*
+A petição inicial é inepta por {{MOTIVO_INEPTIDAO}}, nos termos do art. 330, parágrafo único, do CPC, aplicado subsidiariamente.
+
+### 1.3 Da Prescrição/Decadência *(se aplicável)*
+A presente ação foi proposta fora do prazo legal previsto no art. {{ARTIGO_PRAZO}} da {{DIPLOMA_LEGAL_PRAZO}}, tendo decorrido {{TEMPO_DECORRIDO}} entre {{DATA_FATO}} e {{DATA_PROTOCOLO}}.
+
+### 1.4 {{OUTRA_PRELIMINAR}} *(se aplicável)*
+{{DESCRICAO_OUTRA_PRELIMINAR}}
+
+---
+
+## II — DO MÉRITO
+
+### 2.1 Negativa Geral dos Fatos
+Os fatos narrados na petição inicial **não correspondem à realidade**, sendo improcedentes as alegações do(a) requerente. O(A) requerido(a) nega, categoricamente, {{DESCRICAO_NEGATIVA_FATOS}}.
+
+### 2.2 Dos Fatos Verdadeiros
+Em verdade, o que ocorreu foi {{VERSAO_REQUERIDO}}, conforme documentos em anexo (Docs. {{NUMEROS_DOCS}}).
+
+### 2.3 Da Ausência dos Requisitos Legais
+Para a procedência da ação seria necessário que {{REQUISITO_AUSENTE}}, o que não se verifica no caso concreto, pois {{JUSTIFICATIVA}}.
+
+### 2.4 Da Jurisprudência Favorável
+O TSE já decidiu em hipóteses análogas que *"{{JURISPRUDENCIA_FAVORAVEL}}"* (TSE, Ac. nº {{REFERENCIA_ACORDAO}}).
+
+### 2.5 {{ARGUMENTO_ADICIONAL}} *(se houver)*
+{{DESCRICAO_ARGUMENTO_ADICIONAL}}
+
+---
+
+## III — DAS PROVAS
+
+Requer a produção das seguintes provas:
+
+- **Documental:** documentos acostados (Docs. {{LISTA_DOCS}});
+- **Testemunhal:** {{NOME_TESTEMUNHA_1}}, {{QUALIFICACAO_TEST_1}}; {{NOME_TESTEMUNHA_2}}, {{QUALIFICACAO_TEST_2}};
+- **Pericial:** {{TIPO_PERICIA}};
+- Demais provas em direito admitidas.
+
+---
+
+## IV — DO PEDIDO
+
+Ante o exposto, requer:
+
+1. O acolhimento das preliminares arguidas, com a extinção do processo sem resolução do mérito, nos termos do art. 485 do CPC;
+2. Subsidiariamente, no mérito, a **total improcedência** da ação, com a manutenção do {{OBJETO_MANUTENCAO}} (registro / diploma / mandato);
+3. A condenação do(a) requerente nas custas processuais e honorários advocatícios, nos termos do art. 85 do CPC.
+
+Termos em que,
+Pede deferimento.
+
+{{CIDADE}}, {{DATA}}
+
+_____________________________
+{{NOME_ADVOGADO}}
+OAB/{{ESTADO}} nº {{OAB}}
+`,
+      tags: '["contestação","resposta","airc","aije","aime","juridico","eleitoral"]',
+      isDefault: true,
+    },
+  ];
+
+  for (const tmpl of defaultTemplates) {
+    await db.insert(schema.documentTemplate).values({
+      ...tmpl,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
+  }
+
+  // ── Simulador — Sessões de exemplo ───────────────────────────────────────────
+  const simSessions = [
+    {
+      id: "sim1",
+      title: "Eleição Presidencial 2026 — Projeção 1° Turno",
+      description: "Análise do cenário eleitoral presidencial com dados das pesquisas mais recentes",
+      type: "CENARIO_ELEITORAL" as const,
+      status: "DONE" as const,
+      customPrompt: null,
+      createdByUserId: null,
+    },
+    {
+      id: "sim2",
+      title: "Candidato X — Escândalo de Corrupção",
+      description: "Gestão de crise após vazamento de áudios comprometedores a 60 dias da eleição",
+      type: "GESTAO_CRISE" as const,
+      status: "DONE" as const,
+      customPrompt: null,
+      createdByUserId: null,
+    },
+    {
+      id: "sim3",
+      title: "Reação do Eleitorado — Tema Segurança Pública",
+      description: "Como diferentes perfis de eleitor respondem ao posicionamento sobre segurança",
+      type: "OPINIAO_PUBLICA" as const,
+      status: "DONE" as const,
+      customPrompt: null,
+      createdByUserId: null,
+    },
+    {
+      id: "sim4",
+      title: "Estratégia para Virar no 2° Turno",
+      description: "Plano de comunicação para candidato que perdeu o 1° turno e precisa virar no 2°",
+      type: "COMUNICACAO" as const,
+      status: "DRAFT" as const,
+      customPrompt: null,
+      createdByUserId: null,
+    },
+  ];
+
+  for (const s of simSessions) {
+    await db.insert(schema.simulatorSession).values(s).onConflictDoNothing();
+  }
+
+  // Contextos das sessões
+  const simContexts = [
+    // sim1 — Cenário Eleitoral
+    {
+      id: "sctx1",
+      sessionId: "sim1",
+      contextType: "DATA" as const,
+      label: "Pesquisa Datafolha — Jan/2026",
+      content: "Intenção de voto (espontânea): Candidato A (PT): 36%, Candidato B (PL): 28%, Candidato C (MDB): 14%, Branco/Nulo: 12%, Outros: 10%. Rejeição: A=34%, B=41%, C=21%. Aprovação governo atual: 44%.",
+      orderIndex: 0,
+    },
+    {
+      id: "sctx2",
+      sessionId: "sim1",
+      contextType: "DATA" as const,
+      label: "Tendência Dezembro-Janeiro",
+      content: "Candidato A oscilou de 33% para 36% (+3pp). Candidato B caiu de 31% para 28% (-3pp). Candidato C subiu de 10% para 14% (+4pp). Margem de erro: ±2pp. Pesquisa estimulada: A=41%, B=33%, C=18%.",
+      orderIndex: 1,
+    },
+    {
+      id: "sctx3",
+      sessionId: "sim1",
+      contextType: "TEXT" as const,
+      label: "Contexto Político",
+      content: "Eleição presidencial em outubro/2026. Candidato A é o atual presidente buscando reeleição. Candidato B é ex-presidente. Candidato C é governador de estado do centro-oeste e tem perfil moderado. Eleitorado evangélico (~33% do total) está dividido. Região Nordeste concentra ~28% do eleitorado e favorece fortemente o Candidato A.",
+      orderIndex: 2,
+    },
+    // sim2 — Gestão de Crise
+    {
+      id: "sctx4",
+      sessionId: "sim2",
+      contextType: "TEXT" as const,
+      label: "Descrição da Crise",
+      content: "Vazamento de áudios em que o candidato discute com assessores sobre desvio de recursos da campanha anterior. O áudio circula no WhatsApp desde ontem à noite. Mídia nacional já está cobrindo. Eleição é em 60 dias. O candidato está em 2° lugar nas pesquisas, 8 pontos atrás do líder.",
+      orderIndex: 0,
+    },
+    {
+      id: "sctx5",
+      sessionId: "sim2",
+      contextType: "URL" as const,
+      label: "Notícia principal (exemplo)",
+      content: "https://example.com/noticia-crise-candidato — Título: 'Áudios revelam candidato discutindo desvio de verba'",
+      orderIndex: 1,
+    },
+    {
+      id: "sctx6",
+      sessionId: "sim2",
+      contextType: "DATA" as const,
+      label: "Dados antes da crise",
+      content: "Pesquisa 3 dias antes: Candidato em crise: 29%. Líder: 37%. Aprovação pessoal: 52%. Rejeição: 31%. Indecisos: 18%.",
+      orderIndex: 2,
+    },
+    // sim3 — Opinião Pública
+    {
+      id: "sctx7",
+      sessionId: "sim3",
+      contextType: "TEXT" as const,
+      label: "Posicionamento do Candidato",
+      content: "O candidato defende: aumento do efetivo policial em 30%, penas mais severas para crimes hediondos, programa de inteligência policial com uso de IA, descriminalização do porte de arma para cidadãos de zonas rurais, e criação de força-tarefa federal para combate ao crime organizado.",
+      orderIndex: 0,
+    },
+    {
+      id: "sctx8",
+      sessionId: "sim3",
+      contextType: "DATA" as const,
+      label: "Dados de pesquisa — Segurança",
+      content: "73% dos brasileiros consideram segurança pública prioridade máxima. 61% apoiam aumento de penas. 54% são contra descriminalização de armas. 68% acreditam que crime organizado é o maior problema de segurança. Mulheres são 12pp mais contrárias à descriminalização de armas.",
+      orderIndex: 1,
+    },
+  ];
+
+  for (const ctx of simContexts) {
+    await db.insert(schema.simulatorContext).values(ctx).onConflictDoNothing();
+  }
+
+  // Resultados de exemplo para sim1 (Cenário Eleitoral)
+  const simResults = [
+    {
+      id: "sres1",
+      sessionId: "sim1",
+      agentRole: "ANALISTA_QUANTITATIVO",
+      agentPersona: "Especialista em estatística eleitoral e modelagem de votos.",
+      content: "**ANÁLISE QUANTITATIVA — CENÁRIO PRESIDENCIAL 2026**\n\n**Projeção de 1° Turno**\nCom 36% de intenção estimulada para o Candidato A, a projeção matemática indica vitória no 1° turno como improvável, mas não descartável. Para vencer no 1° turno, precisa atingir ~50%+1 dos votos válidos, estimados em ~46-48% considerando brancos e nulos.\n\n**Modelos probabilísticos indicam:**\n- 1° Turno (A): 12% de probabilidade\n- 2° Turno A × B: 67% de vitória para A (rejeição B=41% é determinante)\n- 2° Turno A × C: 58% de vitória para A (C tem menor rejeição, mais competitivo)\n\n**Alerta**: A tendência de C (+4pp em 30 dias) é o movimento mais relevante. Se mantida, C pode ultrapassar B e mudar o cenário do 2° turno.",
+      roundIndex: 0,
+    },
+    {
+      id: "sres2",
+      sessionId: "sim1",
+      agentRole: "ESTRATEGISTA_POLITICO",
+      agentPersona: "Consultor político sênior com 20 anos de experiência em campanhas presidenciais.",
+      content: "**BRIEFING ESTRATÉGICO**\n\n**Cenário atual**: A lidera, mas não domina. A alta rejeição de B (41%) é o maior ativo de A no 2° turno. O crescimento de C é o maior risco.\n\n**Movimento tático crítico**: A deve ignorar B e concentrar fogo em C. Se C for ao 2° turno com A, o resultado é menos previsível — C tem 21% de rejeição vs 34% de A.\n\n**O eleitor decisivo**: Os 18% de indecisos e os eleitores de C são o campo de batalha. Ambos tendem a ser mais moderados, o que favorece C e desfavorece tanto A quanto B.\n\n**Recomendação**: A deveria buscar agressivamente o eleitorado do centro-oeste e classe média urbana antes que C consolide essa base. O tempo para agir é agora.",
+      roundIndex: 0,
+    },
+    {
+      id: "sres3",
+      sessionId: "sim1",
+      agentRole: "ESPECIALISTA_REGIONAL",
+      agentPersona: "Analista de geografia eleitoral com foco nas diferenças regionais do Brasil.",
+      content: "**ANÁLISE REGIONAL**\n\n**Nordeste (28% do eleitorado)**: Base sólida de A, deve entregar ~55% de intenção de voto. Determinante para construir vantagem no 1° turno.\n\n**Sul/Sudeste**: Disputado. B ainda lidera no interior do Sul, mas perdeu força. C cresce no interior paulista e em cidades médias do Sudeste — eleitorado conservador mas não radical.\n\n**Centro-Oeste**: Território de C. Candidato domina as capitais e o agronegócio. Com governador na região, deve concentrar 35-40% dos votos locais.\n\n**Norte**: Volátil. Custo de vida e segurança dominam a pauta — favorece discursos de resultados concretos.\n\n**Conclusão regional**: A vitória ou derrota de A no 1° turno passa pelo Nordeste + São Paulo. Qualquer perda de share paulista para C pode ser fatal.",
+      roundIndex: 0,
+    },
+    // Resultados para sim2 (Gestão de Crise)
+    {
+      id: "sres4",
+      sessionId: "sim2",
+      agentRole: "ASSESSOR_COMUNICACAO_CRISE",
+      agentPersona: "Especialista em gestão de crise de imagem política.",
+      content: "**PLANO DE CRISE — PRIMEIRAS 72H**\n\n**Hora 0-4 (agora)**: Silêncio temporário + reunião de gabinete de crise. NÃO negue sem ter a versão completa dos áudios. Negação prematura que depois desmorona é fatal.\n\n**Hora 4-8**: Nota oficial curta — 'Estamos apurando o contexto completo dos áudios. Reafirmamos nosso compromisso com a legalidade e transparência. Mais informações em breve.'\n\n**Hora 8-24**: Entrevista exclusiva em veículo de credibilidade (Jornal Nacional ou similar). Tom: sereno, não defensivo, proativo. Apresente documentação que contextualize.\n\n**Dias 2-3**: Mobilize aliados para declarações públicas de apoio. Antecipe o ataque — processe quem vazou os áudios (independente do mérito, cria narrativa paralela).\n\n**Risco máximo**: Se o candidato perde mais de 5pp nas pesquisas desta semana, a campanha entra em modo de sobrevivência.",
+      roundIndex: 0,
+    },
+    {
+      id: "sres5",
+      sessionId: "sim2",
+      agentRole: "ADVOGADO_ELEITORAL",
+      agentPersona: "Advogado especialista em direito eleitoral com 15 anos de atuação no TSE.",
+      content: "**ANÁLISE JURÍDICA DA CRISE**\n\n**Risco eleitoral imediato**: Se os áudios configurarem crime eleitoral (abuso de poder econômico), há risco de cassação de registro. Porém, com 60 dias para a eleição, o processo seria improvável de concluir a tempo.\n\n**Ações legais recomendadas**:\n1. Representação no TSE por uso indevido de material obtido ilegalmente\n2. Ação criminal contra os responsáveis pelo vazamento (violação de comunicação privada — Art. 151 CP)\n3. Notificação extrajudicial a veículos que repercutirem sem verificação\n\n**O que NÃO fazer**: Tentar suprimir judicialmente a circulação dos áudios via liminar. Isso gera Streisand Effect e piora a percepção pública.\n\n**Avaliação de risco**: Se os áudios são autênticos e o conteúdo confirmado, o risco jurídico é real mas gerenciável eleitoralmente com boa comunicação.",
+      roundIndex: 0,
+    },
+  ];
+
+  for (const res of simResults) {
+    await db.insert(schema.simulatorResult).values(res).onConflictDoNothing();
+  }
+
+  return c.json({ message: "Seed executado com sucesso!", entities: { cycles: 1, elections: 4, parties: 8, persons: 8, candidacies: 5, polls: 4, scenarios: 9, scenarioCandidates: 22, indicatorTypes: 10, indicatorValues: 39, calendarEvents: 16, alerts: 3, fakeNews: 5, fnMedia: 6, fnEntities: 8, fnCandidates: 3, munProfiles: 6, dfRaProfiles: 5, politicians: 4, socialMedia: 5, electionHistory: 8, documentTemplates: 13, simSessions: 4, simContexts: 8, simResults: 7 } });
 });
 
 // =========================================================
@@ -2785,6 +3892,832 @@ app.delete("/settings/api-keys/:id", authenticatedOnly, async (c) => {
   await db.delete(schema.apiKey).where(and(eq(schema.apiKey.id, c.req.param("id")), eq(schema.apiKey.userId, u.id)));
   await logAction(db, { userId: u.id, userEmail: u.email, action: "DELETE", entity: "api_key", entityId: c.req.param("id"), severity: "WARNING" });
   return c.json({ success: true });
+});
+
+// =========================================================
+// MODELOS DE DOCUMENTOS
+// =========================================================
+
+app.get("/document-templates", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const category = c.req.query("category");
+  const conditions = category ? [eq(schema.documentTemplate.category, category as any)] : [];
+  const rows = await db.select().from(schema.documentTemplate).where(conditions.length ? and(...conditions) : undefined).orderBy(schema.documentTemplate.category, schema.documentTemplate.title);
+  return c.json(rows);
+});
+
+app.get("/document-templates/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const row = await db.select().from(schema.documentTemplate).where(eq(schema.documentTemplate.id, c.req.param("id"))).get();
+  if (!row) return c.json({ error: "Not found" }, 404);
+  return c.json(row);
+});
+
+app.post("/document-templates", authenticatedOnly, rolesRequired(["ADMIN", "SUPERADMIN"]), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const body = await c.req.json();
+  const id = nanoid();
+  await db.insert(schema.documentTemplate).values({
+    id,
+    title: body.title,
+    category: body.category ?? "GERAL",
+    description: body.description ?? null,
+    content: body.content ?? "",
+    tags: body.tags ? JSON.stringify(body.tags) : "[]",
+    isDefault: false,
+    createdBy: u.id,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  await logAction(db, { userId: u.id, userEmail: u.email, action: "CREATE", entity: "document_template", entityId: id, severity: "INFO" });
+  return c.json({ id });
+});
+
+app.put("/document-templates/:id", authenticatedOnly, rolesRequired(["ADMIN", "SUPERADMIN"]), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const id = c.req.param("id");
+  const row = await db.select().from(schema.documentTemplate).where(eq(schema.documentTemplate.id, id)).get();
+  if (!row) return c.json({ error: "Not found" }, 404);
+  const body = await c.req.json();
+  await db.update(schema.documentTemplate).set({
+    title: body.title ?? row.title,
+    category: body.category ?? row.category,
+    description: body.description !== undefined ? body.description : row.description,
+    content: body.content !== undefined ? body.content : row.content,
+    tags: body.tags ? JSON.stringify(body.tags) : row.tags,
+    updatedAt: new Date(),
+  }).where(eq(schema.documentTemplate.id, id));
+  await logAction(db, { userId: u.id, userEmail: u.email, action: "UPDATE", entity: "document_template", entityId: id, severity: "INFO" });
+  return c.json({ success: true });
+});
+
+app.delete("/document-templates/:id", authenticatedOnly, rolesRequired(["ADMIN", "SUPERADMIN"]), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const id = c.req.param("id");
+  const row = await db.select().from(schema.documentTemplate).where(eq(schema.documentTemplate.id, id)).get();
+  if (!row) return c.json({ error: "Not found" }, 404);
+  if (row.isDefault) return c.json({ error: "Não é possível excluir modelos padrão do sistema" }, 403);
+  await db.delete(schema.documentTemplate).where(eq(schema.documentTemplate.id, id));
+  await logAction(db, { userId: u.id, userEmail: u.email, action: "DELETE", entity: "document_template", entityId: id, severity: "WARNING" });
+  return c.json({ success: true });
+});
+
+// =========================================================
+// SIMULADOR ELEITORAL
+// =========================================================
+
+const SIM_TYPES: Record<string, { label: string; agents: Array<{ role: string; persona: string }> }> = {
+  CENARIO_ELEITORAL: {
+    label: "Cenário Eleitoral",
+    agents: [
+      { role: "ANALISTA_QUANTITATIVO", persona: "Especialista em estatística eleitoral e modelagem de votos. Analisa números, tendências e projeções matemáticas." },
+      { role: "ESTRATEGISTA_POLITICO", persona: "Consultor político sênior com 20 anos de experiência em campanhas presidenciais brasileiras. Foca em dinâmicas de poder e alianças." },
+      { role: "ESPECIALISTA_REGIONAL", persona: "Analista de geografia eleitoral com foco nas diferenças regionais do Brasil. Avalia comportamento por estado e região." },
+    ],
+  },
+  OPINIAO_PUBLICA: {
+    label: "Opinião Pública",
+    agents: [
+      { role: "ELEITOR_JOVEM_URBANO", persona: "Jovem de 22 anos, morador de São Paulo, universitário, engajado em redes sociais, preocupado com emprego e meio ambiente." },
+      { role: "ELEITOR_IDOSO_RURAL", persona: "Agricultor de 65 anos do interior do Paraná, aposentado, religioso, preocupado com segurança e custo de vida." },
+      { role: "ELEITOR_MULHER_CLASSE_MEDIA", persona: "Professora de 42 anos do Rio de Janeiro, mãe de 2 filhos, classe média, preocupada com educação e saúde." },
+      { role: "ELEITOR_EVANGELICO", persona: "Pastor evangélico de 50 anos de Goiânia, líder comunitário, influencia centenas de fiéis, foco em valores morais e família." },
+      { role: "ELEITOR_NORDESTE_BAIXA_RENDA", persona: "Trabalhador informal de 35 anos de Fortaleza, beneficiário de programas sociais, preocupado com renda e desemprego." },
+    ],
+  },
+  COMUNICACAO: {
+    label: "Estratégia de Comunicação",
+    agents: [
+      { role: "MARQUETEIRO_ELEITORAL", persona: "Diretor de marketing político com campanhas vencedoras para governadores e senadores. Especialista em posicionamento e narrativa." },
+      { role: "ESPECIALISTA_REDES_SOCIAIS", persona: "Head de digital de campanha, especialista em TikTok, Instagram e WhatsApp para política. Foca em viralização e engajamento." },
+      { role: "CONSULTOR_IMAGEM", persona: "Especialista em imagem pública e media training para políticos. Avalia percepção e reputação do candidato." },
+      { role: "DIRETOR_MIDIA_TRADICIONAL", persona: "Ex-jornalista, especialista em TV, rádio e imprensa. Avalia como o candidato aparece na mídia convencional." },
+    ],
+  },
+  GESTAO_CRISE: {
+    label: "Gestão de Crise",
+    agents: [
+      { role: "ASSESSOR_COMUNICACAO_CRISE", persona: "Especialista em gestão de crise de imagem política. Já gerenciou crises de ministros e presidentes." },
+      { role: "ADVOGADO_ELEITORAL", persona: "Advogado especialista em direito eleitoral com 15 anos de atuação no TSE. Avalia riscos jurídicos e respostas legais." },
+      { role: "CONSULTOR_ANTI_CRISE", persona: "Consultor de riscos políticos, ex-analista de inteligência. Mapeia ameaças e oportunidades na crise." },
+      { role: "PORTA_VOZ_SIMULADO", persona: "Porta-voz experiente de campanha presidencial. Prepara respostas públicas e define o que falar (e o que não falar)." },
+    ],
+  },
+  DEBATE: {
+    label: "Simulação de Debate",
+    agents: [], // gerado dinamicamente a partir dos candidatos no contexto
+  },
+  CUSTOM: {
+    label: "Simulação Livre",
+    agents: [
+      { role: "ANALISTA_SENIOR", persona: "Analista político sênior com visão ampla e imparcial sobre eleições brasileiras." },
+      { role: "OPOSITOR_CRITICO", persona: "Analista crítico que questiona premissas e aponta fraquezas e riscos." },
+      { role: "OTIMISTA_ESTRATEGICO", persona: "Estrategista otimista que identifica oportunidades e caminhos de sucesso." },
+    ],
+  },
+};
+
+type SimCtxRow = typeof schema.simulatorContext.$inferSelect;
+function buildSimulatorSystemPrompt(type: string, contextItems: SimCtxRow[], candidateDetails: string[], agentRole: string, agentPersona: string, customPrompt?: string | null): string {
+  const contextBlock = contextItems.map((ctx, i) => {
+    const prefix = ctx.contextType === "URL" ? `[URL ${i + 1}]` :
+      ctx.contextType === "CANDIDATE" ? `[CANDIDATO]` :
+      ctx.contextType === "VIDEO" ? `[VÍDEO]` :
+      ctx.contextType === "DOCUMENT" ? `[DOCUMENTO]` :
+      ctx.contextType === "DATA" ? `[DADOS]` : `[CONTEXTO ${i + 1}]`;
+    return `${prefix} ${ctx.label}:\n${ctx.content}`;
+  }).join("\n\n");
+
+  const candidateBlock = candidateDetails.length > 0
+    ? `\n\nCANDIDATOS NO CONTEXTO:\n${candidateDetails.join("\n")}`
+    : "";
+
+  const typeDescriptions: Record<string, string> = {
+    CENARIO_ELEITORAL: "Analise o cenário eleitoral com base no contexto fornecido. Projete resultados, identifique tendências e avalie probabilidades para 1° e 2° turno.",
+    OPINIAO_PUBLICA: "Simule como este perfil de eleitor reagiria ao candidato/mensagem/situação descrita no contexto. Seja autêntico ao perfil socioeconômico e às preocupações deste eleitor.",
+    COMUNICACAO: "Desenvolva uma estratégia de comunicação eleitoral com base no contexto. Sugira mensagens-chave, táticas e posicionamentos.",
+    GESTAO_CRISE: "Elabore um plano de gestão de crise com base no contexto. Indique ações imediatas, mensagens, riscos a evitar e oportunidades.",
+    DEBATE: "Simule a posição e os argumentos deste candidato no debate sobre os temas do contexto. Seja fiel ao perfil político do candidato.",
+    CUSTOM: customPrompt || "Analise o contexto fornecido e gere insights políticos relevantes.",
+  };
+
+  return `Você é um simulador de inteligência eleitoral operando como: ${agentRole}
+
+PERFIL DO AGENTE: ${agentPersona}
+
+MISSÃO: ${typeDescriptions[type] || typeDescriptions.CUSTOM}
+
+CONTEXTO DA SIMULAÇÃO:
+${contextBlock}${candidateBlock}
+
+INSTRUÇÕES:
+- Mantenha-se estritamente no papel do agente descrito
+- Baseie sua análise EXCLUSIVAMENTE no contexto fornecido
+- Use linguagem técnica e direta, no estilo de um briefing político
+- Escreva em português do Brasil
+- Seja específico, cite dados e fatos do contexto quando relevante
+- Máximo de 400 palavras
+- Estruture com títulos em negrito quando pertinente`;
+}
+
+// GET /simulator/sessions
+app.get("/simulator/sessions", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const sessions = await db.select().from(schema.simulatorSession)
+    .orderBy(desc(schema.simulatorSession.updatedAt));
+  return c.json(sessions);
+});
+
+// POST /simulator/sessions
+app.post("/simulator/sessions", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  const u = c.get("user");
+  const id = nanoid();
+  await db.insert(schema.simulatorSession).values({
+    id,
+    title: body.title,
+    description: body.description ?? null,
+    type: body.type ?? "CENARIO_ELEITORAL",
+    status: "DRAFT",
+    customPrompt: body.customPrompt ?? null,
+    createdByUserId: u?.id ?? null,
+  });
+  const [session] = await db.select().from(schema.simulatorSession).where(eq(schema.simulatorSession.id, id));
+  return c.json(session, 201);
+});
+
+// GET /simulator/sessions/:id
+app.get("/simulator/sessions/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  const [session] = await db.select().from(schema.simulatorSession).where(eq(schema.simulatorSession.id, id));
+  if (!session) return c.json({ error: "Não encontrado" }, 404);
+  const contexts = await db.select().from(schema.simulatorContext)
+    .where(eq(schema.simulatorContext.sessionId, id))
+    .orderBy(schema.simulatorContext.orderIndex);
+  const results = await db.select().from(schema.simulatorResult)
+    .where(eq(schema.simulatorResult.sessionId, id))
+    .orderBy(schema.simulatorResult.roundIndex, schema.simulatorResult.createdAt);
+  return c.json({ ...session, contexts, results });
+});
+
+// PUT /simulator/sessions/:id
+app.put("/simulator/sessions/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  const body = await c.req.json();
+  const safe = {
+    title: body.title,
+    description: body.description ?? null,
+    type: body.type,
+    customPrompt: body.customPrompt ?? null,
+    updatedAt: new Date(),
+  };
+  await db.update(schema.simulatorSession).set(safe).where(eq(schema.simulatorSession.id, id));
+  const [session] = await db.select().from(schema.simulatorSession).where(eq(schema.simulatorSession.id, id));
+  return c.json(session);
+});
+
+// DELETE /simulator/sessions/:id
+app.delete("/simulator/sessions/:id", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  await db.delete(schema.simulatorSession).where(eq(schema.simulatorSession.id, id));
+  return c.json({ ok: true });
+});
+
+// POST /simulator/sessions/:id/context
+app.post("/simulator/sessions/:id/context", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const sessionId = c.req.param("id");
+  const body = await c.req.json();
+  const id = nanoid();
+  const existing = await db.select().from(schema.simulatorContext).where(eq(schema.simulatorContext.sessionId, sessionId));
+  await db.insert(schema.simulatorContext).values({
+    id,
+    sessionId,
+    contextType: body.contextType ?? "TEXT",
+    label: body.label,
+    content: body.content ?? "",
+    candidateId: body.candidateId ?? null,
+    orderIndex: existing.length,
+  });
+  const [ctx] = await db.select().from(schema.simulatorContext).where(eq(schema.simulatorContext.id, id));
+  return c.json(ctx, 201);
+});
+
+// DELETE /simulator/sessions/:id/context/:ctxId
+app.delete("/simulator/sessions/:id/context/:ctxId", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.simulatorContext).where(eq(schema.simulatorContext.id, c.req.param("ctxId")));
+  return c.json({ ok: true });
+});
+
+// GET /simulator/sessions/:id/results
+app.get("/simulator/sessions/:id/results", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  const results = await db.select().from(schema.simulatorResult)
+    .where(eq(schema.simulatorResult.sessionId, id))
+    .orderBy(schema.simulatorResult.roundIndex, schema.simulatorResult.createdAt);
+  return c.json(results);
+});
+
+// POST /simulator/sessions/:id/run — streaming SSE
+app.post("/simulator/sessions/:id/run", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+
+  const [session] = await db.select().from(schema.simulatorSession).where(eq(schema.simulatorSession.id, id));
+  if (!session) return c.json({ error: "Sessão não encontrada" }, 404);
+
+  const contexts = await db.select().from(schema.simulatorContext)
+    .where(eq(schema.simulatorContext.sessionId, id))
+    .orderBy(schema.simulatorContext.orderIndex);
+
+  // Fetch candidate details for CANDIDATE contexts
+  const candidateDetails: string[] = [];
+  for (const ctx of contexts) {
+    if (ctx.contextType === "CANDIDATE" && ctx.candidateId) {
+      const [cand] = await db.select().from(schema.candidacy).where(eq(schema.candidacy.id, ctx.candidateId));
+      if (cand) {
+        const [person] = cand.personId ? await db.select().from(schema.person).where(eq(schema.person.id, cand.personId)) : [null];
+        candidateDetails.push(`- ${person?.name ?? ctx.label} (${cand.partyAcronym ?? "—"}) — ${cand.office ?? "—"}`);
+      }
+    }
+  }
+
+  // Determine agents
+  let agents = SIM_TYPES[session.type]?.agents ?? SIM_TYPES.CUSTOM.agents;
+
+  // For DEBATE: create agents from CANDIDATE contexts
+  if (session.type === "DEBATE") {
+    const candContexts = contexts.filter(ctx => ctx.contextType === "CANDIDATE");
+    if (candContexts.length > 0) {
+      agents = candContexts.map(ctx => ({
+        role: ctx.label.toUpperCase().replace(/\s+/g, "_"),
+        persona: `Candidato ${ctx.label}. ${ctx.content}`,
+      }));
+    } else {
+      agents = SIM_TYPES.CUSTOM.agents;
+    }
+  }
+
+  // Get next round index
+  const existingResults = await db.select().from(schema.simulatorResult)
+    .where(eq(schema.simulatorResult.sessionId, id));
+  const maxRound = existingResults.reduce((m, r) => Math.max(m, r.roundIndex), -1);
+  const roundIndex = maxRound + 1;
+
+  // Mark session as running
+  await db.update(schema.simulatorSession)
+    .set({ status: "RUNNING", updatedAt: new Date() })
+    .where(eq(schema.simulatorSession.id, id));
+
+  const openai = createOpenAI({
+    baseURL: c.env.AI_GATEWAY_BASE_URL,
+    apiKey: c.env.AI_GATEWAY_API_KEY,
+  });
+
+  // SSE stream
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (data: object) => {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+      };
+
+      try {
+        for (let i = 0; i < agents.length; i++) {
+          const agent = agents[i];
+          send({ type: "agent_start", agentRole: agent.role, agentPersona: agent.persona, agentIndex: i });
+
+          const systemPrompt = buildSimulatorSystemPrompt(
+            session.type, contexts, candidateDetails,
+            agent.role, agent.persona, session.customPrompt
+          );
+
+          const resultId = nanoid();
+          let fullContent = "";
+
+          try {
+            const result = streamText({
+              model: openai.chat("anthropic/claude-haiku-4.5"),
+              messages: [{ role: "user", content: systemPrompt }],
+              maxTokens: 600,
+            });
+
+            for await (const chunk of result.textStream) {
+              fullContent += chunk;
+              send({ type: "chunk", agentRole: agent.role, agentIndex: i, content: chunk });
+            }
+          } catch {
+            fullContent = "Erro ao gerar análise para este agente.";
+            send({ type: "chunk", agentRole: agent.role, agentIndex: i, content: fullContent });
+          }
+
+          // Save result
+          await db.insert(schema.simulatorResult).values({
+            id: resultId,
+            sessionId: id,
+            agentRole: agent.role,
+            agentPersona: agent.persona,
+            content: fullContent,
+            roundIndex,
+          });
+
+          send({ type: "agent_done", agentRole: agent.role, agentIndex: i, resultId });
+        }
+
+        // Mark session done
+        await db.update(schema.simulatorSession)
+          .set({ status: "DONE", updatedAt: new Date() })
+          .where(eq(schema.simulatorSession.id, id));
+
+        send({ type: "simulation_done", roundIndex });
+      } catch (err) {
+        await db.update(schema.simulatorSession)
+          .set({ status: "ERROR", updatedAt: new Date() })
+          .where(eq(schema.simulatorSession.id, id));
+        send({ type: "error", message: String(err) });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      "Connection": "keep-alive",
+    },
+  });
+});
+
+// =========================================================
+// REDE DE INTELIGÊNCIA — Grafo de Relacionamentos
+// =========================================================
+
+type GraphNode = {
+  id: string;
+  label: string;
+  type: string;
+  color: string;
+  meta?: Record<string, unknown>;
+};
+
+type GraphEdge = {
+  source: string;
+  target: string;
+  label: string;
+  color?: string;
+};
+
+const NODE_COLORS: Record<string, string> = {
+  person: "#22c55e",
+  party: "#f59e0b",
+  candidacy: "#06b6d4",
+  election: "#a78bfa",
+  fake_news: "#ef4444",
+  legal_case: "#f97316",
+  coalition: "#8b5cf6",
+  federation: "#ec4899",
+  donation: "#14b8a6",
+  politician: "#84cc16",
+};
+
+const EDGE_COLORS: Record<string, string> = {
+  CANDIDATO_POR: "#86efac",
+  FILIADO_A: "#93c5fd",
+  DISPUTOU: "#fcd34d",
+  COLIGADO_COM: "#c4b5fd",
+  ENVOLVIDO_EM: "#fdba74",
+  CITADO_EM: "#fca5a5",
+  DOOU_PARA: "#5eead4",
+  FEDERADO_COM: "#f9a8d4",
+  MEMBRO_DE: "#cbd5e1",
+  VINCULADO_A: "#a3a3a3",
+};
+
+// GET /graph/search?q=&types=
+app.get("/graph/search", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const q = c.req.query("q") ?? "";
+  const types = (c.req.query("types") ?? "person,party,candidacy").split(",");
+
+  const results: GraphNode[] = [];
+  const search = `%${q}%`;
+
+  if (types.includes("person") && q.length >= 2) {
+    const persons = await db.select().from(schema.person)
+      .where(like(schema.person.fullName, search)).limit(8);
+    for (const p of persons) {
+      results.push({ id: `person:${p.id}`, label: p.fullName, type: "person", color: NODE_COLORS.person, meta: { rawId: p.id, photoUrl: p.photoUrl } });
+    }
+  }
+
+  if (types.includes("party") && q.length >= 1) {
+    const parties = await db.select().from(schema.party)
+      .where(like(schema.party.name, search)).limit(6);
+    for (const p of parties) {
+      results.push({ id: `party:${p.id}`, label: `${p.acronym} — ${p.name}`, type: "party", color: p.colorHex ?? NODE_COLORS.party, meta: { rawId: p.id, acronym: p.acronym } });
+    }
+  }
+
+  if (types.includes("candidacy") && q.length >= 2) {
+    const cands = await db.select({
+      id: schema.candidacy.id,
+      ballotName: schema.candidacy.ballotName,
+      partyAcronym: schema.party.acronym,
+      personName: schema.person.fullName,
+      partyColor: schema.party.colorHex,
+    })
+      .from(schema.candidacy)
+      .leftJoin(schema.person, eq(schema.candidacy.personId, schema.person.id))
+      .leftJoin(schema.party, eq(schema.candidacy.partyId, schema.party.id))
+      .where(like(schema.person.fullName, search))
+      .limit(6);
+    for (const c of cands) {
+      results.push({ id: `candidacy:${c.id}`, label: `${c.personName ?? c.ballotName} (${c.partyAcronym ?? "—"})`, type: "candidacy", color: NODE_COLORS.candidacy, meta: { rawId: c.id } });
+    }
+  }
+
+  if (types.includes("fake_news") && q.length >= 2) {
+    const fns = await db.select().from(schema.fakeNews)
+      .where(like(schema.fakeNews.title, search)).limit(5);
+    for (const fn of fns) {
+      results.push({ id: `fake_news:${fn.id}`, label: fn.title.slice(0, 60), type: "fake_news", color: NODE_COLORS.fake_news, meta: { rawId: fn.id, severity: fn.severity } });
+    }
+  }
+
+  return c.json(results);
+});
+
+// GET /graph/expand/:entityType/:entityId
+app.get("/graph/expand/:entityType/:entityId", authenticatedOnly, async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const entityType = c.req.param("entityType");
+  const entityId = c.req.param("entityId");
+
+  const nodes: GraphNode[] = [];
+  const edges: GraphEdge[] = [];
+  const nodeIds = new Set<string>();
+
+  const addNode = (node: GraphNode) => {
+    if (!nodeIds.has(node.id)) { nodes.push(node); nodeIds.add(node.id); }
+  };
+  const addEdge = (e: GraphEdge) => edges.push(e);
+
+  const srcId = `${entityType}:${entityId}`;
+
+  if (entityType === "person") {
+    const [person] = await db.select().from(schema.person).where(eq(schema.person.id, entityId));
+    if (!person) return c.json({ nodes, edges });
+    addNode({ id: srcId, label: person.fullName, type: "person", color: NODE_COLORS.person, meta: { rawId: entityId, photoUrl: person.photoUrl, cpf: person.cpf, email: person.email } });
+
+    // candidacies
+    const candidacies = await db.select({
+      id: schema.candidacy.id,
+      ballotName: schema.candidacy.ballotName,
+      partyId: schema.candidacy.partyId,
+      partyAcronym: schema.party.acronym,
+      partyColor: schema.party.colorHex,
+      electionId: schema.candidacy.electionId,
+      resultStatus: schema.candidacy.resultStatus,
+      office: schema.office.name,
+    })
+      .from(schema.candidacy)
+      .leftJoin(schema.party, eq(schema.candidacy.partyId, schema.party.id))
+      .leftJoin(schema.election, eq(schema.candidacy.electionId, schema.election.id))
+      .leftJoin(schema.office, eq(schema.election.officeId, schema.office.id))
+      .where(eq(schema.candidacy.personId, entityId));
+
+    for (const cand of candidacies) {
+      const candId = `candidacy:${cand.id}`;
+      addNode({ id: candId, label: `Candidatura: ${cand.office ?? cand.ballotName}`, type: "candidacy", color: NODE_COLORS.candidacy, meta: { rawId: cand.id, resultStatus: cand.resultStatus } });
+      addEdge({ source: srcId, target: candId, label: "CANDIDATO_POR", color: EDGE_COLORS.CANDIDATO_POR });
+
+      if (cand.partyId) {
+        const partyNodeId = `party:${cand.partyId}`;
+        addNode({ id: partyNodeId, label: cand.partyAcronym ?? "Partido", type: "party", color: cand.partyColor ?? NODE_COLORS.party, meta: { rawId: cand.partyId } });
+        addEdge({ source: candId, target: partyNodeId, label: "FILIADO_A", color: EDGE_COLORS.FILIADO_A });
+      }
+      if (cand.electionId) {
+        const elId = `election:${cand.electionId}`;
+        addNode({ id: elId, label: cand.office ?? "Eleição", type: "election", color: NODE_COLORS.election, meta: { rawId: cand.electionId } });
+        addEdge({ source: candId, target: elId, label: "DISPUTOU", color: EDGE_COLORS.DISPUTOU });
+      }
+    }
+
+    // fake news
+    const fnCands = await db.select({ fakeNewsId: schema.fakeNewsCandidate.fakeNewsId, role: schema.fakeNewsCandidate.role, title: schema.fakeNews.title, severity: schema.fakeNews.severity })
+      .from(schema.fakeNewsCandidate)
+      .leftJoin(schema.fakeNews, eq(schema.fakeNewsCandidate.fakeNewsId, schema.fakeNews.id))
+      .where(eq(schema.fakeNewsCandidate.personId, entityId));
+    for (const fn of fnCands) {
+      const fnId = `fake_news:${fn.fakeNewsId}`;
+      addNode({ id: fnId, label: fn.title?.slice(0, 50) ?? "Fake News", type: "fake_news", color: NODE_COLORS.fake_news, meta: { rawId: fn.fakeNewsId, severity: fn.severity, role: fn.role } });
+      addEdge({ source: srcId, target: fnId, label: "CITADO_EM", color: EDGE_COLORS.CITADO_EM });
+    }
+
+    const fnEntities = await db.select({ fakeNewsId: schema.fakeNewsEntity.fakeNewsId, role: schema.fakeNewsEntity.role, title: schema.fakeNews.title })
+      .from(schema.fakeNewsEntity)
+      .leftJoin(schema.fakeNews, eq(schema.fakeNewsEntity.fakeNewsId, schema.fakeNews.id))
+      .where(eq(schema.fakeNewsEntity.personId, entityId));
+    for (const fn of fnEntities) {
+      const fnId = `fake_news:${fn.fakeNewsId}`;
+      if (!nodeIds.has(fnId)) {
+        addNode({ id: fnId, label: fn.title?.slice(0, 50) ?? "Fake News", type: "fake_news", color: NODE_COLORS.fake_news, meta: { rawId: fn.fakeNewsId, role: fn.role } });
+        addEdge({ source: srcId, target: fnId, label: "CITADO_EM", color: EDGE_COLORS.CITADO_EM });
+      }
+    }
+
+    // legal cases via candidacy
+    const legalCases = await db.select({ id: schema.legalCase.id, caseType: schema.legalCase.caseType, status: schema.legalCase.status, candidacyId: schema.legalCase.candidacyId })
+      .from(schema.legalCase)
+      .leftJoin(schema.candidacy, eq(schema.legalCase.candidacyId, schema.candidacy.id))
+      .where(eq(schema.candidacy.personId, entityId));
+    for (const lc of legalCases) {
+      const lcId = `legal_case:${lc.id}`;
+      addNode({ id: lcId, label: `${lc.caseType} (${lc.status})`, type: "legal_case", color: NODE_COLORS.legal_case, meta: { rawId: lc.id, status: lc.status } });
+      addEdge({ source: srcId, target: lcId, label: "ENVOLVIDO_EM", color: EDGE_COLORS.ENVOLVIDO_EM });
+    }
+
+    // politician profile
+    const [pol] = await db.select().from(schema.politician).where(eq(schema.politician.personId, entityId));
+    if (pol?.currentPartyId) {
+      const [polParty] = await db.select().from(schema.party).where(eq(schema.party.id, pol.currentPartyId));
+      if (polParty) {
+        const polPartyId = `party:${polParty.id}`;
+        addNode({ id: polPartyId, label: polParty.acronym, type: "party", color: polParty.colorHex ?? NODE_COLORS.party, meta: { rawId: polParty.id } });
+        addEdge({ source: srcId, target: polPartyId, label: "FILIADO_A", color: EDGE_COLORS.FILIADO_A });
+      }
+    }
+  }
+
+  else if (entityType === "party") {
+    const [party] = await db.select().from(schema.party).where(eq(schema.party.id, entityId));
+    if (!party) return c.json({ nodes, edges });
+    addNode({ id: srcId, label: party.acronym, type: "party", color: party.colorHex ?? NODE_COLORS.party, meta: { rawId: entityId, name: party.name, status: party.status } });
+
+    // candidacies
+    const candidacies = await db.select({
+      id: schema.candidacy.id, ballotName: schema.candidacy.ballotName,
+      personId: schema.candidacy.personId, personName: schema.person.fullName,
+      office: schema.office.name,
+    })
+      .from(schema.candidacy)
+      .leftJoin(schema.person, eq(schema.candidacy.personId, schema.person.id))
+      .leftJoin(schema.election, eq(schema.candidacy.electionId, schema.election.id))
+      .leftJoin(schema.office, eq(schema.election.officeId, schema.office.id))
+      .where(eq(schema.candidacy.partyId, entityId))
+      .limit(12);
+    for (const cand of candidacies) {
+      if (cand.personId) {
+        const personNodeId = `person:${cand.personId}`;
+        addNode({ id: personNodeId, label: cand.personName ?? cand.ballotName, type: "person", color: NODE_COLORS.person, meta: { rawId: cand.personId } });
+        addEdge({ source: personNodeId, target: srcId, label: "FILIADO_A", color: EDGE_COLORS.FILIADO_A });
+      }
+    }
+
+    // federations
+    const fedParties = await db.select({ federationId: schema.federationParty.federationId, fedName: schema.federation.name, fedAcronym: schema.federation.acronym })
+      .from(schema.federationParty)
+      .leftJoin(schema.federation, eq(schema.federationParty.federationId, schema.federation.id))
+      .where(eq(schema.federationParty.partyId, entityId));
+    for (const fp of fedParties) {
+      const fedId = `federation:${fp.federationId}`;
+      addNode({ id: fedId, label: fp.fedAcronym ?? fp.fedName ?? "Federação", type: "federation", color: NODE_COLORS.federation, meta: { rawId: fp.federationId } });
+      addEdge({ source: srcId, target: fedId, label: "FEDERADO_COM", color: EDGE_COLORS.FEDERADO_COM });
+    }
+
+    // legal cases
+    const lcs = await db.select().from(schema.legalCase).where(eq(schema.legalCase.partyId, entityId));
+    for (const lc of lcs) {
+      const lcId = `legal_case:${lc.id}`;
+      addNode({ id: lcId, label: `${lc.caseType} (${lc.status})`, type: "legal_case", color: NODE_COLORS.legal_case, meta: { rawId: lc.id } });
+      addEdge({ source: srcId, target: lcId, label: "ENVOLVIDO_EM", color: EDGE_COLORS.ENVOLVIDO_EM });
+    }
+
+    // fake news entities
+    const fnEntities = await db.select({ fakeNewsId: schema.fakeNewsEntity.fakeNewsId, title: schema.fakeNews.title })
+      .from(schema.fakeNewsEntity)
+      .leftJoin(schema.fakeNews, eq(schema.fakeNewsEntity.fakeNewsId, schema.fakeNews.id))
+      .where(eq(schema.fakeNewsEntity.partyId, entityId));
+    for (const fn of fnEntities) {
+      const fnId = `fake_news:${fn.fakeNewsId}`;
+      addNode({ id: fnId, label: fn.title?.slice(0, 50) ?? "Fake News", type: "fake_news", color: NODE_COLORS.fake_news, meta: { rawId: fn.fakeNewsId } });
+      addEdge({ source: srcId, target: fnId, label: "CITADO_EM", color: EDGE_COLORS.CITADO_EM });
+    }
+  }
+
+  else if (entityType === "candidacy") {
+    const [cand] = await db.select({
+      id: schema.candidacy.id, ballotName: schema.candidacy.ballotName,
+      personId: schema.candidacy.personId, partyId: schema.candidacy.partyId,
+      electionId: schema.candidacy.electionId, resultStatus: schema.candidacy.resultStatus,
+      personName: schema.person.fullName, partyAcronym: schema.party.acronym,
+      partyColor: schema.party.colorHex, officeName: schema.office.name,
+    })
+      .from(schema.candidacy)
+      .leftJoin(schema.person, eq(schema.candidacy.personId, schema.person.id))
+      .leftJoin(schema.party, eq(schema.candidacy.partyId, schema.party.id))
+      .leftJoin(schema.election, eq(schema.candidacy.electionId, schema.election.id))
+      .leftJoin(schema.office, eq(schema.election.officeId, schema.office.id))
+      .where(eq(schema.candidacy.id, entityId));
+    if (!cand) return c.json({ nodes, edges });
+
+    addNode({ id: srcId, label: `${cand.personName ?? cand.ballotName} (${cand.partyAcronym ?? "—"})`, type: "candidacy", color: NODE_COLORS.candidacy, meta: { rawId: entityId, office: cand.officeName, result: cand.resultStatus } });
+
+    if (cand.personId) {
+      const personId = `person:${cand.personId}`;
+      addNode({ id: personId, label: cand.personName ?? "Pessoa", type: "person", color: NODE_COLORS.person, meta: { rawId: cand.personId } });
+      addEdge({ source: personId, target: srcId, label: "CANDIDATO_POR", color: EDGE_COLORS.CANDIDATO_POR });
+    }
+    if (cand.partyId) {
+      const partyId = `party:${cand.partyId}`;
+      addNode({ id: partyId, label: cand.partyAcronym ?? "Partido", type: "party", color: cand.partyColor ?? NODE_COLORS.party, meta: { rawId: cand.partyId } });
+      addEdge({ source: srcId, target: partyId, label: "FILIADO_A", color: EDGE_COLORS.FILIADO_A });
+    }
+    if (cand.electionId) {
+      const elId = `election:${cand.electionId}`;
+      addNode({ id: elId, label: cand.officeName ?? "Eleição", type: "election", color: NODE_COLORS.election, meta: { rawId: cand.electionId } });
+      addEdge({ source: srcId, target: elId, label: "DISPUTOU", color: EDGE_COLORS.DISPUTOU });
+    }
+
+    // legal cases
+    const lcs = await db.select().from(schema.legalCase).where(eq(schema.legalCase.candidacyId, entityId));
+    for (const lc of lcs) {
+      const lcId = `legal_case:${lc.id}`;
+      addNode({ id: lcId, label: `${lc.caseType} (${lc.status})`, type: "legal_case", color: NODE_COLORS.legal_case, meta: { rawId: lc.id, status: lc.status } });
+      addEdge({ source: srcId, target: lcId, label: "ENVOLVIDO_EM", color: EDGE_COLORS.ENVOLVIDO_EM });
+    }
+
+    // campaign donations
+    const accounts = await db.select().from(schema.campaignAccount).where(eq(schema.campaignAccount.candidacyId, entityId));
+    for (const acc of accounts) {
+      const donations = await db.select().from(schema.campaignDonation)
+        .where(eq(schema.campaignDonation.campaignAccountId, acc.id)).limit(5);
+      for (const don of donations) {
+        const donId = `donation:${don.id}`;
+        addNode({ id: donId, label: `${don.donorName ?? "Doador"} R${don.amount?.toLocaleString("pt-BR")}`, type: "donation", color: NODE_COLORS.donation, meta: { rawId: don.id, amount: don.amount, donorType: don.donorType } });
+        addEdge({ source: donId, target: srcId, label: "DOOU_PARA", color: EDGE_COLORS.DOOU_PARA });
+      }
+    }
+  }
+
+  else if (entityType === "fake_news") {
+    const [fn] = await db.select().from(schema.fakeNews).where(eq(schema.fakeNews.id, entityId));
+    if (!fn) return c.json({ nodes, edges });
+    addNode({ id: srcId, label: fn.title.slice(0, 60), type: "fake_news", color: NODE_COLORS.fake_news, meta: { rawId: entityId, severity: fn.severity, status: fn.status, platform: fn.platform } });
+
+    const fnCands = await db.select().from(schema.fakeNewsCandidate).where(eq(schema.fakeNewsCandidate.fakeNewsId, entityId));
+    for (const fnc of fnCands) {
+      if (fnc.personId) {
+        const personId = `person:${fnc.personId}`;
+        addNode({ id: personId, label: fnc.candidateName, type: "person", color: NODE_COLORS.person, meta: { rawId: fnc.personId, role: fnc.role } });
+        addEdge({ source: personId, target: srcId, label: "CITADO_EM", color: EDGE_COLORS.CITADO_EM });
+      }
+    }
+
+    const fnEntities = await db.select().from(schema.fakeNewsEntity).where(eq(schema.fakeNewsEntity.fakeNewsId, entityId));
+    for (const fne of fnEntities) {
+      if (fne.personId) {
+        const personId = `person:${fne.personId}`;
+        addNode({ id: personId, label: fne.entityName, type: "person", color: NODE_COLORS.person, meta: { rawId: fne.personId, role: fne.role } });
+        addEdge({ source: personId, target: srcId, label: "CITADO_EM", color: EDGE_COLORS.CITADO_EM });
+      }
+      if (fne.partyId) {
+        const partyNodeId = `party:${fne.partyId}`;
+        const [party] = await db.select().from(schema.party).where(eq(schema.party.id, fne.partyId));
+        addNode({ id: partyNodeId, label: party?.acronym ?? fne.entityName, type: "party", color: party?.colorHex ?? NODE_COLORS.party, meta: { rawId: fne.partyId } });
+        addEdge({ source: partyNodeId, target: srcId, label: "CITADO_EM", color: EDGE_COLORS.CITADO_EM });
+      }
+    }
+  }
+
+  else if (entityType === "legal_case") {
+    const [lc] = await db.select().from(schema.legalCase).where(eq(schema.legalCase.id, entityId));
+    if (!lc) return c.json({ nodes, edges });
+    addNode({ id: srcId, label: `${lc.caseType} — ${lc.courtName ?? "Tribunal"}`, type: "legal_case", color: NODE_COLORS.legal_case, meta: { rawId: entityId, status: lc.status, outcome: lc.outcome } });
+
+    if (lc.candidacyId) {
+      const [cand] = await db.select({ id: schema.candidacy.id, personName: schema.person.fullName, partyAcronym: schema.party.acronym })
+        .from(schema.candidacy)
+        .leftJoin(schema.person, eq(schema.candidacy.personId, schema.person.id))
+        .leftJoin(schema.party, eq(schema.candidacy.partyId, schema.party.id))
+        .where(eq(schema.candidacy.id, lc.candidacyId));
+      if (cand) {
+        const candId = `candidacy:${cand.id}`;
+        addNode({ id: candId, label: `${cand.personName} (${cand.partyAcronym})`, type: "candidacy", color: NODE_COLORS.candidacy, meta: { rawId: cand.id } });
+        addEdge({ source: candId, target: srcId, label: "ENVOLVIDO_EM", color: EDGE_COLORS.ENVOLVIDO_EM });
+      }
+    }
+    if (lc.partyId) {
+      const [party] = await db.select().from(schema.party).where(eq(schema.party.id, lc.partyId));
+      if (party) {
+        const partyId = `party:${party.id}`;
+        addNode({ id: partyId, label: party.acronym, type: "party", color: party.colorHex ?? NODE_COLORS.party, meta: { rawId: party.id } });
+        addEdge({ source: partyId, target: srcId, label: "ENVOLVIDO_EM", color: EDGE_COLORS.ENVOLVIDO_EM });
+      }
+    }
+  }
+
+  return c.json({ nodes, edges });
+});
+
+// POST /graph/analyze — análise IA do grafo atual (streaming)
+app.post("/graph/analyze", authenticatedOnly, async (c) => {
+  const { nodes, edges, focusLabel } = await c.req.json();
+
+  const openai = createOpenAI({
+    baseURL: c.env.AI_GATEWAY_BASE_URL,
+    apiKey: c.env.AI_GATEWAY_API_KEY,
+  });
+
+  const nodesSummary = (nodes as GraphNode[]).map(n => `- [${n.type.toUpperCase()}] ${n.label}`).join("\n");
+  const edgesSummary = (edges as GraphEdge[]).map(e => {
+    const src = (nodes as GraphNode[]).find(n => n.id === e.source)?.label ?? e.source;
+    const tgt = (nodes as GraphNode[]).find(n => n.id === e.target)?.label ?? e.target;
+    return `- ${src} → ${e.label} → ${tgt}`;
+  }).join("\n");
+
+  const prompt = `Você é um analista de inteligência eleitoral especializado em detecção de redes de influência, fraudes e irregularidades políticas no Brasil.
+
+Analise a seguinte rede de relacionamentos políticos centrada em: **${focusLabel ?? "entidade selecionada"}**
+
+**NÓS NA REDE (${(nodes as GraphNode[]).length} entidades):**
+${nodesSummary}
+
+**RELACIONAMENTOS (${(edges as GraphEdge[]).length} conexões):**
+${edgesSummary}
+
+**ANÁLISE SOLICITADA:**
+
+1. **MAPEAMENTO DE PODER** — Quais são os nós mais influentes (hubs)? Quem centraliza mais conexões?
+
+2. **RISCOS JURÍDICOS E COMPLIANCE** — Identifique entidades com casos jurídicos ativos. Avalie o risco de cassação ou inelegibilidade.
+
+3. **PADRÕES SUSPEITOS** — Detecte padrões anômalos: doações cruzadas, fake news direcionadas, coligações contraditórias, isolamento político.
+
+4. **REDE DE FAKE NEWS** — Mapeie quais entidades estão mais expostas a fake news e qual o padrão de targeting.
+
+5. **RECOMENDAÇÕES TÁTICAS** — 3 ações prioritárias de inteligência eleitoral baseadas nesta rede.
+
+Seja direto, técnico e baseado nos dados. Escreva em português do Brasil no estilo de um briefing de inteligência. Máximo 600 palavras.`;
+
+  const result = streamText({
+    model: openai.chat("anthropic/claude-haiku-4.5"),
+    messages: [{ role: "user", content: prompt }],
+    maxTokens: 800,
+  });
+
+  return result.toTextStreamResponse();
 });
 
 // =========================================================

@@ -995,3 +995,75 @@ export const apiKey = sqliteTable("api_key", {
   index("idx_api_key_hash").on(t.keyHash),
   index("idx_api_key_user").on(t.userId),
 ]);
+
+// =========================================================
+// MODELOS DE DOCUMENTOS — Templates para geração automática
+// =========================================================
+
+export const documentTemplate = sqliteTable("document_template", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  category: text("category", { enum: ["FAKE_NEWS", "MILITANCIA", "JURIDICO", "GERAL"] }).notNull().default("GERAL"),
+  description: text("description"),
+  content: text("content").notNull().default(""),
+  tags: text("tags").default("[]"),          // JSON array of strings
+  isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
+  createdBy: text("created_by").references(() => user.id, { onDelete: "set null" }),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_doc_template_category").on(t.category),
+  index("idx_doc_template_default").on(t.isDefault),
+]);
+
+// =========================================================
+// SIMULADOR ELEITORAL — Sessões, Contextos e Resultados
+// =========================================================
+
+export const simulatorSession = sqliteTable("simulator_session", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  description: text("description"),
+  type: text("type", {
+    enum: ["CENARIO_ELEITORAL", "OPINIAO_PUBLICA", "COMUNICACAO", "GESTAO_CRISE", "DEBATE", "CUSTOM"],
+  }).notNull().default("CENARIO_ELEITORAL"),
+  status: text("status", {
+    enum: ["DRAFT", "RUNNING", "DONE", "ERROR"],
+  }).notNull().default("DRAFT"),
+  customPrompt: text("custom_prompt"),
+  createdByUserId: text("created_by_user_id").references(() => user.id, { onDelete: "set null" }),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_sim_session_type").on(t.type),
+  index("idx_sim_session_status").on(t.status),
+  index("idx_sim_session_user").on(t.createdByUserId),
+]);
+
+export const simulatorContext = sqliteTable("simulator_context", {
+  id: text("id").primaryKey(),
+  sessionId: text("session_id").notNull().references(() => simulatorSession.id, { onDelete: "cascade" }),
+  contextType: text("context_type", {
+    enum: ["TEXT", "URL", "DOCUMENT", "VIDEO", "CANDIDATE", "DATA"],
+  }).notNull().default("TEXT"),
+  label: text("label").notNull(),
+  content: text("content").notNull().default(""),
+  candidateId: text("candidate_id").references(() => candidacy.id, { onDelete: "set null" }),
+  orderIndex: integer("order_index").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_sim_context_session").on(t.sessionId),
+]);
+
+export const simulatorResult = sqliteTable("simulator_result", {
+  id: text("id").primaryKey(),
+  sessionId: text("session_id").notNull().references(() => simulatorSession.id, { onDelete: "cascade" }),
+  agentRole: text("agent_role").notNull(),
+  agentPersona: text("agent_persona"),
+  content: text("content").notNull().default(""),
+  roundIndex: integer("round_index").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_sim_result_session").on(t.sessionId),
+  index("idx_sim_result_round").on(t.roundIndex),
+]);

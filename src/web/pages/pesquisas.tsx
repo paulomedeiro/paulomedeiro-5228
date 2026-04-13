@@ -1,4 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
+import { useRefreshInterval } from "../lib/refresh-context";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, RadarChart, Radar, PolarGrid, PolarAngleAxis, Cell } from "recharts";
 
 // ─── tipos ───────────────────────────────────────────────────────────────────
@@ -83,6 +84,7 @@ interface Office {
 }
 
 interface Party { id: string; name: string; acronym: string; colorHex?: string; }
+interface ElectionCycle { id: string; electionYear: number; electionKind: string; status: string; }
 
 // ─── constantes ──────────────────────────────────────────────────────────────
 
@@ -113,11 +115,13 @@ const INDICATOR_COLOR: Record<string, string> = {
 // ─── componente principal ─────────────────────────────────────────────────────
 
 export default function Pesquisas() {
+  const { refreshInterval } = useRefreshInterval();
   // listas
   const [polls, setPolls] = useState<PollResearch[]>([]);
   const [jurisdictions, setJurisdictions] = useState<Jurisdiction[]>([]);
   const [offices, setOffices] = useState<Office[]>([]);
   const [parties, setParties] = useState<Party[]>([]);
+  const [electionCycles, setElectionCycles] = useState<ElectionCycle[]>([]);
   const [indicatorTypes, setIndicatorTypes] = useState<IndicatorType[]>([]);
 
   // filtros
@@ -192,19 +196,25 @@ export default function Pesquisas() {
       fetch("/api/offices").then(r => r.json()),
       fetch("/api/parties").then(r => r.json()),
       fetch("/api/poll-indicator-types").then(r => r.json()),
-    ]).then(([j, o, p, it]) => {
+      fetch("/api/election-cycles").then(r => r.json()),
+    ]).then(([j, o, p, it, ec]) => {
       setJurisdictions(j);
       setOffices(o);
       setParties(p);
       setIndicatorTypes(it);
+      setElectionCycles(ec);
     });
   }, []);
 
   useEffect(() => {
     fetchPolls();
-    const interval = setInterval(fetchPolls, 30000);
-    return () => clearInterval(interval);
   }, [fetchPolls]);
+
+  useEffect(() => {
+    if (refreshInterval === 0) return;
+    const interval = setInterval(fetchPolls, refreshInterval);
+    return () => clearInterval(interval);
+  }, [fetchPolls, refreshInterval]);
 
   useEffect(() => {
     if (selectedPoll) fetchScenarios(selectedPoll.id);
@@ -217,9 +227,13 @@ export default function Pesquisas() {
   // ─── mutações ────────────────────────────────────────────────────────────────
 
   const savePoll = async () => {
+    if (!pollForm.registrationCode?.trim()) { alert("Código TSE obrigatório"); return; }
+    if (!pollForm.instituteName?.trim()) { alert("Instituto obrigatório"); return; }
+    if (!pollForm.jurisdictionId) { alert("Selecione uma região"); return; }
     const method = editingPoll ? "PUT" : "POST";
     const url = editingPoll ? `/api/polls/${editingPoll.id}` : "/api/polls";
-    await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(pollForm) });
+    const res = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(pollForm) });
+    if (!res.ok) { const err = await res.json().catch(() => ({})); alert("Erro ao salvar: " + (err.error ?? res.status)); return; }
     setShowPollForm(false); setEditingPoll(null); setPollForm({ status: "REGISTRADA", roundNumber: 1 });
     fetchPolls();
   };
@@ -672,6 +686,13 @@ export default function Pesquisas() {
                   <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Contratante</label>
                   <input className="mil-input w-full" value={pollForm.contractorName ?? ""} onChange={e => setPollForm(f => ({ ...f, contractorName: e.target.value }))} />
                 </div>
+              </div>
+              <div>
+                <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Ciclo Eleitoral *</label>
+                <select className="mil-input w-full" value={pollForm.electionCycleId ?? ""} onChange={e => setPollForm(f => ({ ...f, electionCycleId: e.target.value }))}>
+                  <option value="">AUTO (mais recente)</option>
+                  {electionCycles.map(ec => <option key={ec.id} value={ec.id}>{ec.electionYear} — {ec.electionKind} [{ec.status}]</option>)}
+                </select>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>

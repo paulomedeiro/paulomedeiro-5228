@@ -1,4 +1,15 @@
 import { useEffect, useState } from "react";
+import { useRefreshInterval } from "../lib/refresh-context";
+
+function safeDate(val: unknown): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+  if (typeof val === "string") { const d = new Date(val); return isNaN(d.getTime()) ? null : d; }
+  if (typeof val === "number") { const ms = val > 1e10 ? val : val * 1000; const d = new Date(ms); return isNaN(d.getTime()) ? null : d; }
+  return null;
+}
+const fmtDateTime = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleString("pt-BR") : "—"; };
+const fmtTime = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleTimeString("pt-BR") : "—"; };
 
 interface AuditLog {
   id: string;
@@ -36,13 +47,13 @@ const ACTION_ICONS: Record<string, string> = {
 };
 
 export default function Logs() {
+  const { refreshInterval } = useRefreshInterval();
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [loading, setLoading] = useState(false);
   const [filterSeverity, setFilterSeverity] = useState("ALL");
   const [filterAction, setFilterAction] = useState("ALL");
   const [filterEntity, setFilterEntity] = useState("ALL");
   const [search, setSearch] = useState("");
-  const [autoRefresh, setAutoRefresh] = useState(true);
   const [lastUpdate, setLastUpdate] = useState(new Date());
 
   const fetchLogs = async () => {
@@ -57,10 +68,13 @@ export default function Logs() {
 
   useEffect(() => {
     fetchLogs();
-    if (!autoRefresh) return;
-    const interval = setInterval(fetchLogs, 15000);
+  }, []);
+
+  useEffect(() => {
+    if (refreshInterval === 0) return;
+    const interval = setInterval(fetchLogs, refreshInterval);
     return () => clearInterval(interval);
-  }, [autoRefresh]);
+  }, [refreshInterval]);
 
   const entities = [...new Set(logs.map(l => l.entity))].sort();
   const actions = [...new Set(logs.map(l => l.action))].sort();
@@ -91,14 +105,6 @@ export default function Logs() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <button
-            onClick={() => setAutoRefresh(!autoRefresh)}
-            className={`font-rajdhani text-[10px] font-bold tracking-widest uppercase px-3 py-1.5 border transition-all ${
-              autoRefresh ? "border-green-500 bg-green-900/30 text-green-400" : "border-green-900/40 text-green-800"
-            }`}
-          >
-            {autoRefresh ? "⟳ AUTO-REFRESH" : "◻ MANUAL"}
-          </button>
           <button onClick={fetchLogs} className="mil-btn">
             ↻ ATUALIZAR
           </button>
@@ -165,7 +171,7 @@ export default function Logs() {
               {filtered.map(log => (
                 <tr key={log.id} style={{ background: SEVERITY_BG[log.severity] }}>
                   <td className="font-mono-mil text-[10px] whitespace-nowrap">
-                    {new Date(log.createdAt * 1000).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "medium" })}
+                    {fmtDateTime(log.createdAt)}
                   </td>
                   <td className="text-center">
                     <div
@@ -214,7 +220,7 @@ export default function Logs() {
         <div className="space-y-1">
           {logs.slice(0, 5).map(log => (
             <div key={log.id} className="flex items-center gap-2 font-mono-mil text-[10px]">
-              <span className="text-green-800">{new Date(log.createdAt * 1000).toLocaleTimeString("pt-BR")}</span>
+              <span className="text-green-800">{fmtTime(log.createdAt)}</span>
               <span style={{ color: SEVERITY_COLORS[log.severity] }}>[{log.severity}]</span>
               <span className="text-green-600">{log.userEmail ?? "sistema"}</span>
               <span className="text-green-800">→</span>

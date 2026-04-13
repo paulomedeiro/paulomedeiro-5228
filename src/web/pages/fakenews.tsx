@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef, useCallback } from "react";
+import { useRefreshInterval } from "../lib/refresh-context";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -210,14 +211,19 @@ const viralLabel = (v?: number) => {
 };
 
 const fmtNum = (n?: number|null) => n !== undefined && n !== null ? n.toLocaleString("pt-BR") : "—";
-const fmtDate = (ts?: number|null) => {
-  if (!ts) return "—";
-  return new Date(ts > 1e10 ? ts : ts*1000).toLocaleString("pt-BR");
-};
+function safeDate(val: unknown): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+  if (typeof val === "string") { const d = new Date(val); return isNaN(d.getTime()) ? null : d; }
+  if (typeof val === "number") { const ms = val > 1e10 ? val : val * 1000; const d = new Date(ms); return isNaN(d.getTime()) ? null : d; }
+  return null;
+}
+const fmtDate = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleString("pt-BR") : "—"; };
 
 // ─── componente principal ─────────────────────────────────────────────────────
 
 export default function FakeNews() {
+  const { refreshInterval } = useRefreshInterval();
   const [items, setItems] = useState<FakeNews[]>([]);
   const [stats, setStats] = useState<Stats|null>(null);
   const [selected, setSelected] = useState<FakeNews|null>(null);
@@ -278,9 +284,13 @@ export default function FakeNews() {
 
   useEffect(() => {
     fetchList();
-    const t = setInterval(fetchList, 60000); // 1 min auto-refresh
-    return () => clearInterval(t);
   }, [fetchList]);
+
+  useEffect(() => {
+    if (refreshInterval === 0) return;
+    const t = setInterval(fetchList, refreshInterval);
+    return () => clearInterval(t);
+  }, [fetchList, refreshInterval]);
 
   // ── save/delete ────────────────────────────────────────────────────────────
   const saveItem = async () => {
@@ -969,7 +979,7 @@ ${aiText ? `<hr class="div"/>
                       ◈ ANÁLISE DE INTELIGÊNCIA
                       {aiLoading && <span className="inline-flex items-center gap-1 font-mono-mil text-[9px] text-amber-600"><span className="inline-block w-2 h-2 border border-amber-500 border-t-transparent rounded-full animate-spin" /> GERANDO...</span>}
                     </h3>
-                    <p className="font-mono-mil text-[9px] text-green-700">CLAUDE HAIKU{aiGeneratedAt ? ` · GERADO: ${aiGeneratedAt}` : ""}</p>
+                    <p className="font-mono-mil text-[9px] text-green-700">PROPERO.AI{aiGeneratedAt ? ` · GERADO: ${aiGeneratedAt}` : ""}</p>
                   </div>
                   <div className="flex gap-2">
                     {aiText && !aiLoading && (

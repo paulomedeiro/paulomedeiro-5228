@@ -1,5 +1,11 @@
 import { useEffect, useState } from "react";
 
+const fmtDateStr = (str?: string | null) => {
+  if (!str) return "—";
+  const d = new Date(str + "T12:00:00");
+  return isNaN(d.getTime()) ? "—" : d.toLocaleDateString("pt-BR");
+};
+
 interface ElectionCycle {
   id: string;
   electionYear: number;
@@ -125,14 +131,14 @@ export default function Ciclos() {
               <div className="flex justify-between">
                 <span>1° TURNO</span>
                 <span className="text-green-400">
-                  {new Date(c.firstRoundDate).toLocaleDateString("pt-BR")}
+                  {fmtDateStr(c.firstRoundDate)}
                 </span>
               </div>
               {c.secondRoundDate && (
                 <div className="flex justify-between">
                   <span>2° TURNO</span>
                   <span className="text-amber-400">
-                    {new Date(c.secondRoundDate).toLocaleDateString("pt-BR")}
+                    {fmtDateStr(c.secondRoundDate)}
                   </span>
                 </div>
               )}

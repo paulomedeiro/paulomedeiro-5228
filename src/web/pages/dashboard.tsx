@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef, useCallback } from "react";
+import { useRefreshInterval } from "../lib/refresh-context";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from "recharts";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -53,6 +54,7 @@ const INDICATOR_COLORS: Record<string, string> = {
 };
 
 const REFRESH_OPTIONS = [
+  { label: "OFF", value: 0 },
   { label: "5 min", value: 5 * 60 * 1000 },
   { label: "15 min", value: 15 * 60 * 1000 },
   { label: "30 min", value: 30 * 60 * 1000 },
@@ -63,12 +65,16 @@ const REFRESH_OPTIONS = [
 const daysToElection = () =>
   Math.max(0, Math.ceil((new Date("2026-10-04").getTime() - Date.now()) / 86400000));
 
-// ─── helper: formata timestamp ────────────────────────────────────────────────
-const fmtDate = (ts?: number) => {
-  if (!ts) return "—";
-  const ms = ts > 1e10 ? ts : ts * 1000;
-  return new Date(ms).toLocaleDateString("pt-BR");
-};
+// ─── helpers de data universais ──────────────────────────────────────────────
+function safeDate(val: unknown): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+  if (typeof val === "string") { const d = new Date(val); return isNaN(d.getTime()) ? null : d; }
+  if (typeof val === "number") { const ms = val > 1e10 ? val : val * 1000; const d = new Date(ms); return isNaN(d.getTime()) ? null : d; }
+  return null;
+}
+const fmtDate = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleDateString("pt-BR") : "—"; };
+const fmtDateTime = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleString("pt-BR") : "—"; };
 const fmtTime = (d: Date) => d.toLocaleTimeString("pt-BR");
 
 // ─── componente principal ─────────────────────────────────────────────────────
@@ -80,7 +86,8 @@ export default function Dashboard() {
   const [consolidation, setConsolidation] = useState<ConsolidationData | null>(null);
   const [lastUpdated, setLastUpdated] = useState(new Date());
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [refreshInterval, setRefreshInterval] = useState(30 * 60 * 1000); // 30 min default
+  const { refreshInterval, setRefreshInterval } = useRefreshInterval();
+  const refreshIntervalRef = useRef(refreshInterval);
   const [countdown, setCountdown] = useState(daysToElection());
   const [nextRefreshIn, setNextRefreshIn] = useState(0);
   const [aiTriggered, setAiTriggered] = useState(false);
@@ -162,14 +169,36 @@ export default function Dashboard() {
     return () => clearInterval(ct);
   }, [fetchAll]);
 
+  // Manter ref sincronizado com state (evita closure stale no setInterval)
+  useEffect(() => { refreshIntervalRef.current = refreshInterval; }, [refreshInterval]);
+
   useEffect(() => {
     if (intervalRef.current) clearInterval(intervalRef.current);
-    setNextRefreshIn(refreshInterval / 1000);
-    intervalRef.current = setInterval(() => { fetchAll(); setNextRefreshIn(refreshInterval / 1000); }, refreshInterval);
     if (countdownRef.current) clearInterval(countdownRef.current);
-    countdownRef.current = setInterval(() => setNextRefreshIn(n => Math.max(0, n - 1)), 1000);
-    return () => { clearInterval(intervalRef.current); clearInterval(countdownRef.current); };
-  }, [refreshInterval, fetchAll]);
+
+    if (refreshInterval === 0) {
+      // OFF — sem auto-refresh
+      setNextRefreshIn(0);
+      return;
+    }
+
+    setNextRefreshIn(refreshInterval / 1000);
+
+    intervalRef.current = setInterval(() => {
+      fetchAll();
+      setNextRefreshIn(refreshIntervalRef.current / 1000);
+    }, refreshInterval);
+
+    countdownRef.current = setInterval(() => {
+      setNextRefreshIn(n => Math.max(0, n - 1));
+    }, 1000);
+
+    return () => {
+      clearInterval(intervalRef.current);
+      clearInterval(countdownRef.current);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshInterval]);
 
   // ─── fullscreen API ───────────────────────────────────────────────────────────
   const toggleFullscreen = () => {
@@ -315,7 +344,7 @@ export default function Dashboard() {
                   <div className="status-dot mt-1 flex-shrink-0" style={{ background: SEVERITY_COLOR[log.severity], boxShadow: `0 0 4px ${SEVERITY_COLOR[log.severity]}` }} />
                   <div className="min-w-0">
                     <div className="font-rajdhani font-semibold text-[11px] text-green-300">{log.action} → <span className="text-green-500">{log.entity}</span></div>
-                    <div className="font-mono-mil text-[9px] text-green-800">{log.userEmail ?? "sistema"} · {new Date(log.createdAt > 1e10 ? log.createdAt : log.createdAt * 1000).toLocaleTimeString("pt-BR")}</div>
+                    <div className="font-mono-mil text-[9px] text-green-800">{log.userEmail ?? "sistema"} · {safeDate(log.createdAt)?.toLocaleTimeString("pt-BR") ?? "—"}</div>
                   </div>
                 </div>
               ))}
@@ -380,7 +409,7 @@ function PresidentialPanel({
     return `${m}:${String(s).padStart(2, "0")}`;
   };
 
-  const progressPct = (nextRefreshIn / (refreshInterval / 1000)) * 100;
+  const progressPct = refreshInterval === 0 ? 0 : (nextRefreshIn / (refreshInterval / 1000)) * 100;
 
   return (
     <div
@@ -404,26 +433,40 @@ function PresidentialPanel({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {/* Barra de progresso do refresh */}
-          <div className="flex items-center gap-1.5">
-            <span className="font-mono-mil text-[9px] text-green-700">PRÓXIMA ATZ</span>
-            <div className="w-20 h-1.5 bg-green-900/30 border border-green-900/50 overflow-hidden">
-              <div className="h-full bg-green-600 transition-all duration-1000" style={{ width: `${progressPct}%` }} />
+          {/* Barra de progresso do refresh — oculta quando OFF */}
+          {refreshInterval > 0 && (
+            <div className="flex items-center gap-1.5">
+              <span className="font-mono-mil text-[9px] text-green-700">PRÓXIMA ATZ</span>
+              <div className="w-20 h-1.5 bg-green-900/30 border border-green-900/50 overflow-hidden">
+                <div className="h-full bg-green-600 transition-all duration-1000" style={{ width: `${progressPct}%` }} />
+              </div>
+              <span className="font-mono-mil text-[10px] text-green-500 tabular-nums w-10">{fmtCountdown(nextRefreshIn)}</span>
             </div>
-            <span className="font-mono-mil text-[10px] text-green-500 tabular-nums w-10">{fmtCountdown(nextRefreshIn)}</span>
-          </div>
+          )}
 
           {/* Seletor de intervalo */}
           <div className="flex gap-1">
-            {REFRESH_OPTIONS.map(opt => (
-              <button
-                key={opt.value}
-                onClick={() => onRefreshIntervalChange(opt.value)}
-                className={`font-rajdhani text-[9px] font-bold tracking-widest uppercase px-2 py-1 border transition-all ${refreshInterval === opt.value ? "border-green-500 bg-green-900/30 text-green-400" : "border-green-900/40 text-green-800 hover:text-green-600"}`}
-              >
-                {opt.label}
-              </button>
-            ))}
+            {REFRESH_OPTIONS.map(opt => {
+              const isActive = refreshInterval === opt.value;
+              const isOff = opt.value === 0;
+              return (
+                <button
+                  key={opt.value}
+                  onClick={() => onRefreshIntervalChange(opt.value)}
+                  className={`font-rajdhani text-[9px] font-bold tracking-widest uppercase px-2 py-1 border transition-all ${
+                    isActive
+                      ? isOff
+                        ? "border-red-600 bg-red-900/30 text-red-400"
+                        : "border-green-500 bg-green-900/30 text-green-400"
+                      : isOff
+                        ? "border-red-900/40 text-red-900 hover:text-red-600 hover:border-red-700"
+                        : "border-green-900/40 text-green-800 hover:text-green-600"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
 
           {/* Botão atualizar agora */}
@@ -932,7 +975,7 @@ function AiAnalysisPanel({
     <span>📊 ${consolidation?.summary.totalPolls ?? 0} pesquisas consolidadas</span>
     <span>👥 ${(consolidation?.summary.totalSample ?? 0).toLocaleString("pt-BR")} eleitores</span>
     <span>🕐 ${generatedAt.current || new Date().toLocaleString("pt-BR")}</span>
-    <span>🤖 Modelo: Claude Haiku</span>
+    <span>🤖 Modelo: PROPERO.AI</span>
   </div>
 </div>
 
@@ -972,7 +1015,7 @@ function AiAnalysisPanel({
 <div class="ai-section">
   <div class="ai-header">
     <div class="ai-title">Análise de Inteligência Eleitoral</div>
-    <div class="ai-model">Gerado por IA (Claude Haiku) · ${new Date().toLocaleDateString("pt-BR")}</div>
+    <div class="ai-model">Gerado por IA (PROPERO.AI) · ${new Date().toLocaleDateString("pt-BR")}</div>
   </div>
   <div class="ai-content" id="ai-md"></div>
 </div>
@@ -1015,7 +1058,7 @@ function AiAnalysisPanel({
             )}
           </h2>
           <p className="font-mono-mil text-[10px] text-green-700">
-            CONDIÇÕES DE VITÓRIA — MODELO: CLAUDE HAIKU — BASE: {consolidation?.summary.totalPolls ?? 0} PESQUISAS / {(consolidation?.summary.totalSample ?? 0).toLocaleString("pt-BR")} ELEITORES
+            CONDIÇÕES DE VITÓRIA — MODELO: PROPERO.AI — BASE: {consolidation?.summary.totalPolls ?? 0} PESQUISAS / {(consolidation?.summary.totalSample ?? 0).toLocaleString("pt-BR")} ELEITORES
           </p>
         </div>
 
@@ -1099,7 +1142,7 @@ function AiAnalysisPanel({
             </div>
             <div className="flex items-center gap-2">
               <span className="rank-badge text-[8px] text-amber-400 border-amber-700">ANÁLISE IA</span>
-              <span className="rank-badge text-[8px] text-blue-400 border-blue-800">CLAUDE HAIKU</span>
+              <span className="rank-badge text-[8px] text-blue-400 border-blue-800">PROPERO.AI</span>
             </div>
           </div>
 

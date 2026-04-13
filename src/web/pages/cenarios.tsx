@@ -1,4 +1,13 @@
 import { useEffect, useState, useRef, useCallback } from "react";
+
+function safeDate(val: unknown): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+  if (typeof val === "string") { const d = new Date(val); return isNaN(d.getTime()) ? null : d; }
+  if (typeof val === "number") { const ms = val > 1e10 ? val : val * 1000; const d = new Date(ms); return isNaN(d.getTime()) ? null : d; }
+  return null;
+}
+const fmtDateTime = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleString("pt-BR") : "—"; };
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -385,7 +394,7 @@ ${spectrumRows ? `
 ${aiText ? `
 <hr class="div"/>
 <div class="ai-section">
-  <div class="ai-title">Análise de Inteligência por IA — Claude Haiku</div>
+  <div class="ai-title">Análise de Inteligência por IA — PROPERO.AI</div>
   <div class="ai-md" id="aimd"></div>
 </div>` : ""}
 
@@ -486,7 +495,7 @@ ${aiText ? `
               </div>
             )}
             <div className="flex gap-1 mt-1.5 justify-end">
-              <button onClick={e => { e.stopPropagation(); setEditingAnalysis(a); setAnalysisForm({ ...a }); setShowAnalysisForm(true); }} className="font-mono-mil text-[8px] text-green-700 hover:text-green-400">[E]</button>
+              <button onClick={e => { e.stopPropagation(); setEditingAnalysis(a); const { jurisdictionName: _jn, jurisdictionUf: _ju, officeName: _on, officeSphere: _os, candidates: _c, aiAnalysis: _ai, ...editableFields } = a as any; setAnalysisForm(editableFields); setShowAnalysisForm(true); }} className="font-mono-mil text-[8px] text-green-700 hover:text-green-400">[E]</button>
               <button onClick={e => { e.stopPropagation(); deleteAnalysis(a.id); }} className="font-mono-mil text-[8px] text-red-800 hover:text-red-400">[X]</button>
             </div>
           </div>
@@ -828,9 +837,9 @@ ${aiText ? `
                     {aiLoading && <span className="inline-flex items-center gap-1 font-mono-mil text-[9px] text-amber-600"><span className="inline-block w-2 h-2 border border-amber-500 border-t-transparent rounded-full animate-spin" /> GERANDO...</span>}
                   </h3>
                   <p className="font-mono-mil text-[9px] text-green-700">
-                    MODELO: CLAUDE HAIKU ·
+                    MODELO: PROPERO.AI ·
                     {selected.aiGeneratedAt
-                      ? ` GERADO: ${new Date(selected.aiGeneratedAt > 1e10 ? selected.aiGeneratedAt : selected.aiGeneratedAt * 1000).toLocaleString("pt-BR")}`
+                      ? ` GERADO: ${fmtDateTime(selected.aiGeneratedAt)}`
                       : " NÃO GERADO"}
                   </p>
                 </div>
@@ -940,10 +949,10 @@ ${aiText ? `
               <div className="border border-green-900/30 p-3">
                 <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">PARÂMETROS DO ELEITORADO</div>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Eleitorado Total</label><input type="number" className="mil-input w-full" value={analysisForm.totalElectorate ?? ""} onChange={e => setAnalysisForm(f => ({...f, totalElectorate: Number(e.target.value)||undefined}))} placeholder="1000000" /></div>
-                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Comparecimento (%)</label><input type="number" step="0.1" className="mil-input w-full" value={analysisForm.estimatedTurnout ?? ""} onChange={e => setAnalysisForm(f => ({...f, estimatedTurnout: Number(e.target.value)||undefined}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Abstenção (%)</label><input type="number" step="0.1" className="mil-input w-full" value={analysisForm.estimatedAbstention ?? ""} onChange={e => setAnalysisForm(f => ({...f, estimatedAbstention: Number(e.target.value)||undefined}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Nulos/Brancos (%)</label><input type="number" step="0.1" className="mil-input w-full" value={analysisForm.estimatedNullBlank ?? ""} onChange={e => setAnalysisForm(f => ({...f, estimatedNullBlank: Number(e.target.value)||undefined}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Eleitorado Total</label><input type="number" className="mil-input w-full" value={analysisForm.totalElectorate ?? ""} onChange={e => setAnalysisForm(f => ({...f, totalElectorate: e.target.value === "" ? undefined : Number(e.target.value)}))} placeholder="1000000" /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Comparecimento (%)</label><input type="number" step="0.1" className="mil-input w-full" value={analysisForm.estimatedTurnout ?? ""} onChange={e => setAnalysisForm(f => ({...f, estimatedTurnout: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Abstenção (%)</label><input type="number" step="0.1" className="mil-input w-full" value={analysisForm.estimatedAbstention ?? ""} onChange={e => setAnalysisForm(f => ({...f, estimatedAbstention: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Nulos/Brancos (%)</label><input type="number" step="0.1" className="mil-input w-full" value={analysisForm.estimatedNullBlank ?? ""} onChange={e => setAnalysisForm(f => ({...f, estimatedNullBlank: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
                 </div>
               </div>
 
@@ -964,7 +973,7 @@ ${aiText ? `
                       <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">{f.label}</label>
                       <input type="number" step="0.1" className="mil-input w-full"
                         value={(analysisForm as Record<string, unknown>)[f.key] as number ?? ""}
-                        onChange={e => setAnalysisForm(prev => ({...prev, [f.key]: Number(e.target.value)||undefined}))} />
+                        onChange={e => setAnalysisForm(prev => ({...prev, [f.key]: e.target.value === "" ? undefined : Number(e.target.value)}))} />
                     </div>
                   ))}
                 </div>
@@ -980,7 +989,7 @@ ${aiText ? `
                       <input type="number" step="0.1" className="mil-input w-full text-xs"
                         style={{ borderBottomColor: s.color }}
                         value={(analysisForm as Record<string, unknown>)[s.key] as number ?? ""}
-                        onChange={e => setAnalysisForm(prev => ({...prev, [s.key]: Number(e.target.value)||undefined}))} />
+                        onChange={e => setAnalysisForm(prev => ({...prev, [s.key]: e.target.value === "" ? undefined : Number(e.target.value)}))} />
                     </div>
                   ))}
                 </div>
@@ -1031,9 +1040,9 @@ ${aiText ? `
               <div className="border border-green-900/30 p-3">
                 <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">INDICADORES ELEITORAIS (da pesquisa)</div>
                 <div className="grid grid-cols-3 gap-3">
-                  <div><label className="block font-rajdhani text-[10px] text-green-600 tracking-widest uppercase mb-1">Intenção de Voto (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseVotingIntention ?? ""} onChange={e => setCandidateForm(f => ({...f, baseVotingIntention: Number(e.target.value)||undefined}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] tracking-widest uppercase mb-1" style={{ color: "#34d399" }}>Aprovação (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseApproval ?? ""} onChange={e => setCandidateForm(f => ({...f, baseApproval: Number(e.target.value)||undefined}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] text-red-600 tracking-widest uppercase mb-1">Rejeição (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseRejection ?? ""} onChange={e => setCandidateForm(f => ({...f, baseRejection: Number(e.target.value)||undefined}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-600 tracking-widest uppercase mb-1">Intenção de Voto (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseVotingIntention ?? ""} onChange={e => setCandidateForm(f => ({...f, baseVotingIntention: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] tracking-widest uppercase mb-1" style={{ color: "#34d399" }}>Aprovação (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseApproval ?? ""} onChange={e => setCandidateForm(f => ({...f, baseApproval: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-red-600 tracking-widest uppercase mb-1">Rejeição (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseRejection ?? ""} onChange={e => setCandidateForm(f => ({...f, baseRejection: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
                 </div>
               </div>
 
@@ -1041,10 +1050,10 @@ ${aiText ? `
               <div className="border border-green-900/30 p-3">
                 <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">PERFIL DO ELEITOR DESTE CANDIDATO</div>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Masculino (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.voterPctMale ?? ""} onChange={e => setCandidateForm(f => ({...f, voterPctMale: Number(e.target.value)||undefined}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Feminino (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.voterPctFemale ?? ""} onChange={e => setCandidateForm(f => ({...f, voterPctFemale: Number(e.target.value)||undefined}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Jovens ≤29 (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.voterPctYouth ?? ""} onChange={e => setCandidateForm(f => ({...f, voterPctYouth: Number(e.target.value)||undefined}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Idosos 60+ (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.voterPctElderly ?? ""} onChange={e => setCandidateForm(f => ({...f, voterPctElderly: Number(e.target.value)||undefined}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Masculino (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.voterPctMale ?? ""} onChange={e => setCandidateForm(f => ({...f, voterPctMale: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Feminino (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.voterPctFemale ?? ""} onChange={e => setCandidateForm(f => ({...f, voterPctFemale: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Jovens ≤29 (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.voterPctYouth ?? ""} onChange={e => setCandidateForm(f => ({...f, voterPctYouth: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
+                  <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Idosos 60+ (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.voterPctElderly ?? ""} onChange={e => setCandidateForm(f => ({...f, voterPctElderly: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
                 </div>
               </div>
 
@@ -1058,7 +1067,7 @@ ${aiText ? `
                       <input type="number" step="0.1" className="mil-input w-full text-xs"
                         style={{ borderBottomColor: s.color }}
                         value={(candidateForm as Record<string, unknown>)[s.voterKey] as number ?? ""}
-                        onChange={e => setCandidateForm(prev => ({...prev, [s.voterKey]: Number(e.target.value)||undefined}))} />
+                        onChange={e => setCandidateForm(prev => ({...prev, [s.voterKey]: e.target.value === "" ? undefined : Number(e.target.value)}))} />
                     </div>
                   ))}
                 </div>

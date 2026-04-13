@@ -2,6 +2,15 @@ import { useEffect, useState } from "react";
 import { ROLE_LABELS, ROLE_COLORS, type UserRole } from "../lib/auth";
 import { authClient } from "../lib/auth";
 
+function safeDate(val: unknown): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+  if (typeof val === "string") { const d = new Date(val); return isNaN(d.getTime()) ? null : d; }
+  if (typeof val === "number") { const ms = val > 1e10 ? val : val * 1000; const d = new Date(ms); return isNaN(d.getTime()) ? null : d; }
+  return null;
+}
+const fmtDate = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleDateString("pt-BR") : "—"; };
+
 interface User {
   id: string;
   name: string;
@@ -143,10 +152,10 @@ export default function Usuarios() {
                       )}
                     </td>
                     <td className="font-mono-mil text-[10px] text-green-700">
-                      {u.createdAt ? new Date(u.createdAt * 1000).toLocaleDateString("pt-BR") : "—"}
+                      {fmtDate(u.createdAt)}
                     </td>
                     <td className="font-mono-mil text-[10px] text-green-700">
-                      {u.lastLoginAt ? new Date(u.lastLoginAt * 1000).toLocaleDateString("pt-BR") : "—"}
+                      {fmtDate(u.lastLoginAt)}
                     </td>
                     <td className="text-center">
                       {!isMe && (

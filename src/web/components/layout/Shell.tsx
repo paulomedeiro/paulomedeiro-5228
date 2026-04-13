@@ -15,7 +15,9 @@ const navGroups = [
       { path: "/pesquisas", label: "Intel de Pesquisas", icon: "◈", desc: "Pesquisas Eleitorais" },
       { path: "/intel-brasil", label: "Intel Brasil", icon: "⬡", desc: "Intel Brasil — Mapa Político" },
       { path: "/cenarios", label: "Análise de Cenários", icon: "◎", desc: "Cenários Eleitorais" },
+      { path: "/simulador", label: "Simulador IA", icon: "⟁", desc: "Simulador Eleitoral IA" },
       { path: "/fakenews", label: "Fake News", icon: "⚠", desc: "Fake News & Desinformação" },
+      { path: "/rede", label: "Rede de Inteligência", icon: "⬡", desc: "Grafo de Relacionamentos" },
       { path: "/candidatos", label: "Perfis de Campo", icon: "◉", desc: "Candidatos" },
       { path: "/pessoas", label: "Banco de Pessoas", icon: "◑", desc: "Pessoas" },
     ],
@@ -39,6 +41,7 @@ const navGroups = [
     label: "ADMINISTRAÇÃO",
     items: [
       { path: "/configuracoes", label: "Configurações", icon: "⚙", desc: "Configurações" },
+      { path: "/modelos", label: "Modelos", icon: "◧", desc: "Modelos de Documentos", adminOnly: true },
       { path: "/usuarios", label: "Gestão de Pessoal", icon: "◑", desc: "Usuários", adminOnly: true },
       { path: "/logs", label: "Registro de Ops.", icon: "▣", desc: "Audit Logs", adminOnly: true },
     ],

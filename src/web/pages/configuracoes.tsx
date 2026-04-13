@@ -115,10 +115,14 @@ const PROVIDERS: {
   },
 ];
 
-const fmtDate = (ts?: number | null) => {
-  if (!ts) return "—";
-  return new Date(ts > 1e10 ? ts : ts * 1000).toLocaleString("pt-BR");
-};
+function safeDate(val: unknown): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+  if (typeof val === "string") { const d = new Date(val); return isNaN(d.getTime()) ? null : d; }
+  if (typeof val === "number") { const ms = val > 1e10 ? val : val * 1000; const d = new Date(ms); return isNaN(d.getTime()) ? null : d; }
+  return null;
+}
+const fmtDate = (val?: unknown) => { const d = safeDate(val); return d ? d.toLocaleString("pt-BR") : "—"; };
 
 // ─── componente principal ─────────────────────────────────────────────────────
 
@@ -546,7 +550,7 @@ export default function Configuracoes() {
                   <div className="flex items-center gap-4 font-mono-mil text-[9px] text-green-800">
                     <span>CRIADA: {fmtDate(ak.createdAt)}</span>
                     {ak.lastUsedAt && <span>ÚLTIMO USO: {fmtDate(ak.lastUsedAt)}</span>}
-                    {ak.expiresAt && <span className={new Date(ak.expiresAt * 1000) < new Date() ? "text-red-500" : "text-amber-600"}>EXPIRA: {fmtDate(ak.expiresAt)}</span>}
+                    {ak.expiresAt && <span className={(safeDate(ak.expiresAt)?.getTime() ?? Infinity) < Date.now() ? "text-red-500" : "text-amber-600"}>EXPIRA: {fmtDate(ak.expiresAt)}</span>}
                   </div>
                 </div>
               );
