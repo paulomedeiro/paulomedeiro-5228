@@ -127,6 +127,7 @@ export default function Cenarios() {
   const [aiText, setAiText] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
   const aiRef = useRef<HTMLDivElement>(null);
 
   // Modais
@@ -186,6 +187,14 @@ export default function Cenarios() {
     await fetch(`/api/scenario-analyses/${id}`, { method: "DELETE" });
     if (selected?.id === id) { setSelected(null); setCandidates([]); }
     fetchAnalyses();
+  };
+
+  const duplicateAnalysis = async (id: string) => {
+    const res = await fetch(`/api/scenario-analyses/${id}/duplicate`, { method: "POST" });
+    if (!res.ok) { alert("Erro ao duplicar cenário"); return; }
+    const { id: newId } = await res.json();
+    await fetchAnalyses();
+    fetchDetail(newId);
   };
 
   const saveCandidate = async () => {
@@ -495,7 +504,8 @@ ${aiText ? `
               </div>
             )}
             <div className="flex gap-1 mt-1.5 justify-end">
-              <button onClick={e => { e.stopPropagation(); setEditingAnalysis(a); const { jurisdictionName: _jn, jurisdictionUf: _ju, officeName: _on, officeSphere: _os, candidates: _c, aiAnalysis: _ai, ...editableFields } = a as any; setAnalysisForm(editableFields); setShowAnalysisForm(true); }} className="font-mono-mil text-[8px] text-green-700 hover:text-green-400">[E]</button>
+              <button onClick={async e => { e.stopPropagation(); const res = await fetch(`/api/scenario-analyses/${a.id}`); const full = await res.json(); setEditingAnalysis(full); const { jurisdictionName: _jn, jurisdictionUf: _ju, officeName: _on, officeSphere: _os, candidates: _c, aiAnalysis: _ai, ...editableFields } = full; setAnalysisForm(editableFields); setShowAnalysisForm(true); }} className="font-mono-mil text-[8px] text-green-700 hover:text-green-400">[E]</button>
+              <button onClick={e => { e.stopPropagation(); duplicateAnalysis(a.id); }} className="font-mono-mil text-[8px] text-amber-700 hover:text-amber-400">[D]</button>
               <button onClick={e => { e.stopPropagation(); deleteAnalysis(a.id); }} className="font-mono-mil text-[8px] text-red-800 hover:text-red-400">[X]</button>
             </div>
           </div>
@@ -612,8 +622,22 @@ ${aiText ? `
               <div className="mil-card p-4">
                 <div className="flex items-center justify-between mb-3">
                   <h3 className="font-rajdhani font-bold text-sm text-green-400">CANDIDATOS ({candidates.length})</h3>
-                  <button onClick={() => { setEditingCandidate(null); setCandidateForm({ partyColorHex: "#4ade80", orderIndex: candidates.length }); setShowCandidateForm(true); }}
-                    className="mil-btn text-[9px] px-2 py-0.5">+ CANDIDATO</button>
+                  <button onClick={() => {
+                    setEditingCandidate(null);
+                    const defaults: Partial<ScenarioCandidate> = { partyColorHex: "#4ade80", orderIndex: candidates.length };
+                    if (selected) {
+                      if (selected.pctMale    != null) defaults.voterPctMale    = selected.pctMale;
+                      if (selected.pctFemale  != null) defaults.voterPctFemale  = selected.pctFemale;
+                      if (selected.pctYouth   != null) defaults.voterPctYouth   = selected.pctYouth;
+                      if (selected.pctElderly != null) defaults.voterPctElderly = selected.pctElderly;
+                      for (const s of SPECTRUM_LABELS) {
+                        const v = (selected as Record<string, unknown>)[s.key] as number | undefined;
+                        if (v != null) (defaults as Record<string, unknown>)[s.voterKey] = v;
+                      }
+                    }
+                    setCandidateForm(defaults);
+                    setShowCandidateForm(true);
+                  }} className="mil-btn text-[9px] px-2 py-0.5">+ CANDIDATO</button>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full mil-table text-[10px]">
@@ -1074,8 +1098,37 @@ ${aiText ? `
               </div>
 
               <div>
-                <label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Observações</label>
-                <textarea className="mil-input w-full" rows={2} value={candidateForm.notes ?? ""} onChange={e => setCandidateForm(f => ({...f, notes: e.target.value}))} />
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-rajdhani text-[10px] text-green-700 tracking-widest uppercase">Perfil / Contexto político</label>
+                  <button
+                    type="button"
+                    disabled={profileLoading || !candidateForm.candidateName}
+                    onClick={async () => {
+                      if (!candidateForm.candidateName) return;
+                      setProfileLoading(true);
+                      try {
+                        const res = await fetch("/api/scenario-analyses/candidate-profile", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            candidateName: candidateForm.candidateName,
+                            partyAcronym: candidateForm.partyAcronym,
+                            jurisdiction: selected ? `${selected.jurisdictionId}` : undefined,
+                            office: selected ? `${selected.officeId}` : undefined,
+                          }),
+                        });
+                        const data = await res.json();
+                        if (data.profile) setCandidateForm(f => ({ ...f, notes: data.profile }));
+                      } catch { /* noop */ } finally {
+                        setProfileLoading(false);
+                      }
+                    }}
+                    className="font-mono-mil text-[8px] px-2 py-0.5 border border-amber-700/50 text-amber-500 hover:text-amber-300 hover:border-amber-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  >
+                    {profileLoading ? "BUSCANDO..." : "⚡ GERAR PERFIL IA"}
+                  </button>
+                </div>
+                <textarea className="mil-input w-full" rows={5} value={candidateForm.notes ?? ""} onChange={e => setCandidateForm(f => ({...f, notes: e.target.value}))} placeholder="Ex: Governador de TO (2023–2026). Clique em ⚡ GERAR PERFIL IA para buscar automaticamente..." />
               </div>
             </div>
             <div className="flex gap-3 mt-5">

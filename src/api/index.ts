@@ -1277,6 +1277,64 @@ app.delete("/scenario-analyses/:id", authenticatedOnly, rolesRequired("SUPERADMI
   return c.json({ success: true });
 });
 
+app.post("/scenario-analyses/:id/duplicate", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const u = c.get("user") as schema.User;
+  const srcId = c.req.param("id");
+
+  const [src] = await db.select().from(schema.scenarioAnalysis).where(eq(schema.scenarioAnalysis.id, srcId));
+  if (!src) return c.json({ error: "Não encontrado" }, 404);
+
+  const candidates = await db.select().from(schema.scenarioAnalysisCandidate)
+    .where(eq(schema.scenarioAnalysisCandidate.scenarioAnalysisId, srcId))
+    .orderBy(schema.scenarioAnalysisCandidate.orderIndex);
+
+  const newId = nanoid();
+  const SCENARIO_COPY_FIELDS = ["description","jurisdictionId","officeId","electionCycleId",
+    "totalElectorate","estimatedTurnout","estimatedAbstention","estimatedNullBlank","estimatedValidVotes",
+    "pctMale","pctFemale","pctYouth","pctElderly",
+    "pctFarLeft","pctLeft","pctCenterLeft","pctCenter","pctCenterRight","pctRight","pctFarRight",
+    "pctIdeologicalVote","pctCandidateVote","pctPartyVote"] as const;
+
+  const scenarioCopy: Record<string, unknown> = { id: newId, name: `Cópia de ${src.name}`, status: "RASCUNHO", createdByUserId: u?.id };
+  for (const k of SCENARIO_COPY_FIELDS) {
+    if (src[k] !== undefined && src[k] !== null) scenarioCopy[k] = src[k];
+  }
+  await db.insert(schema.scenarioAnalysis).values(scenarioCopy as any);
+
+  for (const cand of candidates) {
+    await db.insert(schema.scenarioAnalysisCandidate).values({
+      id: nanoid(),
+      scenarioAnalysisId: newId,
+      personId: cand.personId,
+      partyId: cand.partyId,
+      candidateName: cand.candidateName,
+      partyAcronym: cand.partyAcronym,
+      partyColorHex: cand.partyColorHex,
+      baseVotingIntention: cand.baseVotingIntention,
+      baseApproval: cand.baseApproval,
+      baseRejection: cand.baseRejection,
+      voterPctMale: cand.voterPctMale,
+      voterPctFemale: cand.voterPctFemale,
+      voterPctYouth: cand.voterPctYouth,
+      voterPctElderly: cand.voterPctElderly,
+      voterPctFarLeft: cand.voterPctFarLeft,
+      voterPctLeft: cand.voterPctLeft,
+      voterPctCenterLeft: cand.voterPctCenterLeft,
+      voterPctCenter: cand.voterPctCenter,
+      voterPctCenterRight: cand.voterPctCenterRight,
+      voterPctRight: cand.voterPctRight,
+      voterPctFarRight: cand.voterPctFarRight,
+      orderIndex: cand.orderIndex,
+      notes: cand.notes,
+      // projectedVotes, projectedPct, viabilityScore omitidos — recalcular
+    });
+  }
+
+  await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "scenario_analysis", entityId: newId });
+  return c.json({ id: newId }, 201);
+});
+
 // ── Candidatos do cenário ─────────────────────────────────────────────────────
 
 app.get("/scenario-analyses/:id/candidates", authenticatedOnly, async (c) => {
@@ -1308,6 +1366,56 @@ app.delete("/scenario-analyses/:id/candidates/:cid", authenticatedOnly, rolesReq
   const db = drizzle(c.env.DB, { schema });
   await db.delete(schema.scenarioAnalysisCandidate).where(eq(schema.scenarioAnalysisCandidate.id, c.req.param("cid")));
   return c.json({ success: true });
+});
+
+// ── Perfil de candidato via IA (Perplexity Sonar — busca web) ─────────────────
+app.post("/scenario-analyses/candidate-profile", authenticatedOnly, async (c) => {
+  const { candidateName, partyAcronym, jurisdiction, office } = await c.req.json();
+  if (!candidateName) return c.json({ error: "candidateName obrigatório" }, 400);
+
+  const openai = createOpenAI({
+    baseURL: c.env.AI_GATEWAY_BASE_URL,
+    apiKey: c.env.AI_GATEWAY_API_KEY,
+  });
+
+  const context = [
+    jurisdiction ? `Estado/região: ${jurisdiction}` : "",
+    office ? `Cargo disputado: ${office}` : "",
+  ].filter(Boolean).join(" | ");
+
+  const prompt = `Você é um analista político brasileiro especializado em eleições de 2026. Pesquise e resuma em até 300 palavras o perfil político atual de ${candidateName}${partyAcronym ? ` (${partyAcronym})` : ""}${context ? ` — ${context}` : ""}.
+
+Escreva em parágrafos corridos, sem Markdown, sem negrito, sem listas, sem títulos e sem números de referência. Cubra os seguintes aspectos:
+- Cargo atual e histórico de mandatos
+- Realizações e projetos de destaque
+- Escândalos, denúncias ou investigações relevantes
+- Imagem pública, pontos fortes e vulnerabilidades eleitorais
+- Base eleitoral e posicionamento ideológico
+
+Seja factual e objetivo. Não inclua notas de rodapé, números de referência, colchetes ou citações. Se não encontrar informações confiáveis sobre este candidato, indique isso em texto simples.`;
+
+  const { text } = await generateText({
+    model: openai.chat("perplexity/sonar"),
+    messages: [{ role: "user", content: prompt }],
+    maxTokens: 600,
+  });
+
+  // Sanitiza resquícios de Markdown e referências numéricas do Perplexity
+  let clean = text;
+  // Remove citation numbers: [1], [2][3], [1, 2]
+  clean = clean.replace(/\[\d+(?:,\s*\d+)*\]/g, "");
+  // Remove markdown bold/italic: **text**, *text*, __text__, _text_
+  clean = clean.replace(/\*{1,2}([^*\n]+)\*{1,2}/g, "$1");
+  clean = clean.replace(/_{1,2}([^_\n]+)_{1,2}/g, "$1");
+  // Remove markdown headings: ## Title → Title
+  clean = clean.replace(/^#{1,6}\s+/gm, "");
+  // Remove markdown list markers at line start: "1. ", "- ", "* "
+  clean = clean.replace(/^\s*\d+\.\s+/gm, "");
+  clean = clean.replace(/^\s*[-*]\s+/gm, "");
+  // Collapse multiple blank lines
+  clean = clean.replace(/\n{3,}/g, "\n\n").trim();
+
+  return c.json({ profile: clean });
 });
 
 // ── Cálculo automático de projeções ──────────────────────────────────────────
@@ -1379,6 +1487,28 @@ app.post("/scenario-analyses/:id/ai-analysis", authenticatedOnly, async (c) => {
 
   const [jurisdiction] = await db.select().from(schema.jurisdiction).where(eq(schema.jurisdiction.id, analysis.jurisdictionId));
   const [office] = await db.select().from(schema.office).where(eq(schema.office.id, analysis.officeId));
+  const [electionCycle] = analysis.electionCycleId
+    ? await db.select().from(schema.electionCycle).where(eq(schema.electionCycle.id, analysis.electionCycleId))
+    : [];
+  const electionYear = electionCycle?.electionYear ?? new Date().getFullYear();
+  const electionKind = electionCycle?.electionKind === "MUNICIPAL" ? "MUNICIPAIS" : "GERAIS";
+
+  // Buscar election vinculada para obter seatsTotal
+  const electionConditions = [
+    eq(schema.election.officeId, analysis.officeId),
+    eq(schema.election.jurisdictionId, analysis.jurisdictionId),
+  ];
+  if (analysis.electionCycleId) electionConditions.push(eq(schema.election.electionCycleId, analysis.electionCycleId));
+  const [linkedElection] = await db.select().from(schema.election).where(and(...electionConditions)).limit(1);
+  const seatsTotal = linkedElection?.seatsTotal ?? 1;
+
+  // Metadados do sistema eleitoral
+  const electoralSystemLabel = office?.electoralSystem === "PROPORCIONAL"
+    ? "Proporcional (lista aberta) — eleitos os mais votados até completar as vagas"
+    : "Majoritário — eleitos por pluralidade de votos";
+  const secondRoundNote = office?.allowsSecondRound
+    ? "Prevê 2° turno se nenhum candidato atingir maioria absoluta (50%+1 dos votos válidos)"
+    : "NÃO há segundo turno — todos os eleitos são definidos no 1° turno por pluralidade de votos";
 
   const electorate = analysis.totalElectorate ?? 0;
   const turnout = analysis.estimatedTurnout ?? 75;
@@ -1402,7 +1532,7 @@ app.post("/scenario-analyses/:id/ai-analysis", authenticatedOnly, async (c) => {
       c.voterPctFarRight && `ext.dir=${c.voterPctFarRight}%`,
     ].filter(Boolean).join(", ") || "não informado";
 
-    return `${i + 1}. **${c.candidateName}** (${c.partyAcronym ?? "—"})
+    return `${i + 1}. **${c.candidateName}** (${c.partyAcronym ?? "—"})${c.notes ? ` — ${c.notes}` : ""}
    - Intenção de voto: ${c.baseVotingIntention ?? "—"}% | Aprovação: ${c.baseApproval ?? "—"}% | Rejeição: ${c.baseRejection ?? "—"}%
    - Projeção: ${proj} | Viabilidade: ${viab}
    - Eleitor: ${c.voterPctMale ?? "—"}% M / ${c.voterPctFemale ?? "—"}% F | Jovens (≤29): ${c.voterPctYouth ?? "—"}%
@@ -1423,7 +1553,10 @@ app.post("/scenario-analyses/:id/ai-analysis", authenticatedOnly, async (c) => {
 
 ## DADOS DO CENÁRIO
 
-**Eleição:** ${office?.name ?? "—"} — ${jurisdiction?.name ?? "—"} ${jurisdiction?.ufCode ? `(${jurisdiction.ufCode})` : ""}
+**Eleição:** ${office?.name ?? "—"} — ${jurisdiction?.name ?? "—"} ${jurisdiction?.ufCode ? `(${jurisdiction.ufCode})` : ""} — ELEIÇÕES ${electionKind} ${electionYear}
+**Sistema eleitoral:** ${electoralSystemLabel}
+**Vagas em disputa:** ${seatsTotal}
+**Segundo turno:** ${secondRoundNote}
 **Cenário:** ${analysis.name}
 ${analysis.description ? `**Descrição:** ${analysis.description}` : ""}
 
@@ -1475,7 +1608,9 @@ Para **cada candidato**, analise separadamente:
 Classifique os candidatos em ordem de viabilidade e atribua uma avaliação qualitativa:
 🟢 ALTA | 🟡 MODERADA | 🔴 BAIXA | ⚫ INVIÁVEL
 
-Seja técnico, direto e fundamentado nos dados. Escreva em português do Brasil no estilo de um relatório de inteligência eleitoral.`;
+Seja técnico, direto e fundamentado nos dados. Escreva em português do Brasil no estilo de um relatório de inteligência eleitoral.
+
+> **IMPORTANTE**: Use APENAS os dados fornecidos acima. NÃO infira, invente ou suponha cargo atual, histórico eleitoral, afiliações ou qualquer informação que não esteja explicitamente presente nos dados do cenário.`;
 
   const openai = createOpenAI({
     baseURL: c.env.AI_GATEWAY_BASE_URL,
@@ -2334,12 +2469,35 @@ app.post("/seed", async (c) => {
 
   // Seed jurisdictions
   const jurisdictions = [
-    { id: "j0", parentId: null, jurisdictionTypeId: "jt1", name: "Brasil", shortName: "BR", ufCode: null, ibgeCode: null, tseCode: null, active: true },
-    { id: "j1", parentId: "j0", jurisdictionTypeId: "jt2", name: "São Paulo", shortName: "SP", ufCode: "SP", ibgeCode: "35", tseCode: null, active: true },
-    { id: "j2", parentId: "j0", jurisdictionTypeId: "jt2", name: "Rio de Janeiro", shortName: "RJ", ufCode: "RJ", ibgeCode: "33", tseCode: null, active: true },
-    { id: "j3", parentId: "j0", jurisdictionTypeId: "jt2", name: "Minas Gerais", shortName: "MG", ufCode: "MG", ibgeCode: "31", tseCode: null, active: true },
-    { id: "j4", parentId: "j0", jurisdictionTypeId: "jt2", name: "Bahia", shortName: "BA", ufCode: "BA", ibgeCode: "29", tseCode: null, active: true },
-    { id: "j5", parentId: "j0", jurisdictionTypeId: "jt2", name: "Rio Grande do Sul", shortName: "RS", ufCode: "RS", ibgeCode: "43", tseCode: null, active: true },
+    { id: "j0",  parentId: null, jurisdictionTypeId: "jt1", name: "Brasil",               shortName: "BR", ufCode: null, ibgeCode: null, tseCode: null, active: true },
+    // Estados — ordenados alfabeticamente, IDs j1–j5 preservados
+    { id: "j24", parentId: "j0", jurisdictionTypeId: "jt2", name: "Acre",                 shortName: "AC", ufCode: "AC", ibgeCode: "12", tseCode: null, active: true },
+    { id: "j18", parentId: "j0", jurisdictionTypeId: "jt2", name: "Alagoas",              shortName: "AL", ufCode: "AL", ibgeCode: "27", tseCode: null, active: true },
+    { id: "j25", parentId: "j0", jurisdictionTypeId: "jt2", name: "Amapá",                shortName: "AP", ufCode: "AP", ibgeCode: "16", tseCode: null, active: true },
+    { id: "j13", parentId: "j0", jurisdictionTypeId: "jt2", name: "Amazonas",             shortName: "AM", ufCode: "AM", ibgeCode: "13", tseCode: null, active: true },
+    { id: "j4",  parentId: "j0", jurisdictionTypeId: "jt2", name: "Bahia",                shortName: "BA", ufCode: "BA", ibgeCode: "29", tseCode: null, active: true },
+    { id: "j9",  parentId: "j0", jurisdictionTypeId: "jt2", name: "Ceará",                shortName: "CE", ufCode: "CE", ibgeCode: "23", tseCode: null, active: true },
+    { id: "j27", parentId: "j0", jurisdictionTypeId: "jt2", name: "Distrito Federal",     shortName: "DF", ufCode: "DF", ibgeCode: "53", tseCode: null, active: true },
+    { id: "j14", parentId: "j0", jurisdictionTypeId: "jt2", name: "Espírito Santo",       shortName: "ES", ufCode: "ES", ibgeCode: "32", tseCode: null, active: true },
+    { id: "j11", parentId: "j0", jurisdictionTypeId: "jt2", name: "Goiás",                shortName: "GO", ufCode: "GO", ibgeCode: "52", tseCode: null, active: true },
+    { id: "j12", parentId: "j0", jurisdictionTypeId: "jt2", name: "Maranhão",             shortName: "MA", ufCode: "MA", ibgeCode: "21", tseCode: null, active: true },
+    { id: "j15", parentId: "j0", jurisdictionTypeId: "jt2", name: "Mato Grosso",          shortName: "MT", ufCode: "MT", ibgeCode: "51", tseCode: null, active: true },
+    { id: "j16", parentId: "j0", jurisdictionTypeId: "jt2", name: "Mato Grosso do Sul",   shortName: "MS", ufCode: "MS", ibgeCode: "50", tseCode: null, active: true },
+    { id: "j3",  parentId: "j0", jurisdictionTypeId: "jt2", name: "Minas Gerais",         shortName: "MG", ufCode: "MG", ibgeCode: "31", tseCode: null, active: true },
+    { id: "j10", parentId: "j0", jurisdictionTypeId: "jt2", name: "Pará",                 shortName: "PA", ufCode: "PA", ibgeCode: "15", tseCode: null, active: true },
+    { id: "j20", parentId: "j0", jurisdictionTypeId: "jt2", name: "Paraíba",              shortName: "PB", ufCode: "PB", ibgeCode: "25", tseCode: null, active: true },
+    { id: "j6",  parentId: "j0", jurisdictionTypeId: "jt2", name: "Paraná",               shortName: "PR", ufCode: "PR", ibgeCode: "41", tseCode: null, active: true },
+    { id: "j8",  parentId: "j0", jurisdictionTypeId: "jt2", name: "Pernambuco",           shortName: "PE", ufCode: "PE", ibgeCode: "26", tseCode: null, active: true },
+    { id: "j19", parentId: "j0", jurisdictionTypeId: "jt2", name: "Piauí",                shortName: "PI", ufCode: "PI", ibgeCode: "22", tseCode: null, active: true },
+    { id: "j2",  parentId: "j0", jurisdictionTypeId: "jt2", name: "Rio de Janeiro",       shortName: "RJ", ufCode: "RJ", ibgeCode: "33", tseCode: null, active: true },
+    { id: "j17", parentId: "j0", jurisdictionTypeId: "jt2", name: "Rio Grande do Norte",  shortName: "RN", ufCode: "RN", ibgeCode: "24", tseCode: null, active: true },
+    { id: "j5",  parentId: "j0", jurisdictionTypeId: "jt2", name: "Rio Grande do Sul",    shortName: "RS", ufCode: "RS", ibgeCode: "43", tseCode: null, active: true },
+    { id: "j22", parentId: "j0", jurisdictionTypeId: "jt2", name: "Rondônia",             shortName: "RO", ufCode: "RO", ibgeCode: "11", tseCode: null, active: true },
+    { id: "j26", parentId: "j0", jurisdictionTypeId: "jt2", name: "Roraima",              shortName: "RR", ufCode: "RR", ibgeCode: "14", tseCode: null, active: true },
+    { id: "j7",  parentId: "j0", jurisdictionTypeId: "jt2", name: "Santa Catarina",       shortName: "SC", ufCode: "SC", ibgeCode: "42", tseCode: null, active: true },
+    { id: "j1",  parentId: "j0", jurisdictionTypeId: "jt2", name: "São Paulo",            shortName: "SP", ufCode: "SP", ibgeCode: "35", tseCode: null, active: true },
+    { id: "j21", parentId: "j0", jurisdictionTypeId: "jt2", name: "Sergipe",              shortName: "SE", ufCode: "SE", ibgeCode: "28", tseCode: null, active: true },
+    { id: "j23", parentId: "j0", jurisdictionTypeId: "jt2", name: "Tocantins",            shortName: "TO", ufCode: "TO", ibgeCode: "17", tseCode: null, active: true },
   ];
   for (const j of jurisdictions) {
     await db.insert(schema.jurisdiction).values(j).onConflictDoNothing();
@@ -2370,10 +2528,12 @@ app.post("/seed", async (c) => {
 
   // Seed elections
   const elections = [
-    { id: "el1", electionCycleId: "ec2026", jurisdictionId: "j0", officeId: "o1", roundNumber: 1, seatsTotal: 1, status: "CAMPANHA" as const },
-    { id: "el2", electionCycleId: "ec2026", jurisdictionId: "j1", officeId: "o2", roundNumber: 1, seatsTotal: 1, status: "CAMPANHA" as const },
-    { id: "el3", electionCycleId: "ec2026", jurisdictionId: "j2", officeId: "o2", roundNumber: 1, seatsTotal: 1, status: "CAMPANHA" as const },
-    { id: "el4", electionCycleId: "ec2026", jurisdictionId: "j1", officeId: "o4", roundNumber: 1, seatsTotal: 70, status: "CAMPANHA" as const },
+    { id: "el1", electionCycleId: "ec2026", jurisdictionId: "j0",  officeId: "o1", roundNumber: 1, seatsTotal: 1,  status: "CAMPANHA" as const },
+    { id: "el2", electionCycleId: "ec2026", jurisdictionId: "j1",  officeId: "o2", roundNumber: 1, seatsTotal: 1,  status: "CAMPANHA" as const },
+    { id: "el3", electionCycleId: "ec2026", jurisdictionId: "j2",  officeId: "o2", roundNumber: 1, seatsTotal: 1,  status: "CAMPANHA" as const },
+    { id: "el4", electionCycleId: "ec2026", jurisdictionId: "j1",  officeId: "o4", roundNumber: 1, seatsTotal: 70, status: "CAMPANHA" as const },
+    // Senado Federal 2026 — vagas de 2/3: cada estado elege 2 senadores
+    { id: "el5", electionCycleId: "ec2026", jurisdictionId: "j23", officeId: "o3", roundNumber: 1, seatsTotal: 2,  status: "CAMPANHA" as const },
   ];
   for (const el of elections) {
     await db.insert(schema.election).values(el).onConflictDoNothing();
