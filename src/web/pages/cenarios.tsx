@@ -45,8 +45,10 @@ interface ScenarioAnalysis {
   pctIdeologicalVote?: number;
   pctCandidateVote?: number;
   pctPartyVote?: number;
+  seatsTotal?: number;
   aiAnalysis?: string;
   aiGeneratedAt?: number;
+  additionalContext?: string;
   jurisdictionName?: string;
   jurisdictionUf?: string;
   officeName?: string;
@@ -102,9 +104,9 @@ const STATUS_COLORS = { RASCUNHO: "#6b7280", ATIVO: "#4ade80", ARQUIVADO: "#3741
 
 const viabilityLabel = (score?: number) => {
   if (!score) return { label: "—", color: "#6b7280" };
-  if (score >= 70) return { label: "🟢 ALTA", color: "#4ade80" };
-  if (score >= 45) return { label: "🟡 MODERADA", color: "#fbbf24" };
-  if (score >= 20) return { label: "🔴 BAIXA", color: "#dc2626" };
+  if (score >= 70) return { label: "🟢 ELEITO", color: "#4ade80" };
+  if (score >= 45) return { label: "🟡 DISPUTA", color: "#fbbf24" };
+  if (score >= 20) return { label: "🔴 FORA", color: "#dc2626" };
   return { label: "⚫ INVIÁVEL", color: "#374151" };
 };
 
@@ -128,6 +130,9 @@ export default function Cenarios() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [additionalContext, setAdditionalContext] = useState("");
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextSaved, setContextSaved] = useState(false);
   const aiRef = useRef<HTMLDivElement>(null);
 
   // Modais
@@ -159,6 +164,8 @@ export default function Cenarios() {
     setCandidates(cands);
     if (detail.aiAnalysis) setAiText(detail.aiAnalysis);
     else setAiText("");
+    setAdditionalContext(detail.additionalContext ?? "");
+    setContextSaved(false);
     setProjection(null);
   }, []);
 
@@ -233,7 +240,11 @@ export default function Cenarios() {
     setGeneratedAt(new Date().toLocaleString("pt-BR"));
 
     try {
-      const res = await fetch(`/api/scenario-analyses/${selected.id}/ai-analysis`, { method: "POST" });
+      const res = await fetch(`/api/scenario-analyses/${selected.id}/ai-analysis`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ additionalContext }),
+      });
       if (!res.ok) throw new Error(`Erro ${res.status}`);
       const reader = res.body!.getReader();
       const decoder = new TextDecoder();
@@ -249,7 +260,7 @@ export default function Cenarios() {
       await fetch(`/api/scenario-analyses/${selected.id}/save-ai`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ aiAnalysis: fullText }),
+        body: JSON.stringify({ aiAnalysis: fullText, additionalContext }),
       });
       fetchDetail(selected.id);
     } catch (e) {
@@ -268,7 +279,16 @@ export default function Cenarios() {
     const votersEst = Math.round(electorate * (turnout / 100));
     const validVotesEst = Math.round(votersEst * ((100 - nullBlank) / 100));
 
-    const candRows = candidates.map(c => `
+    const pdfRankMap = new Map<string, number>();
+    [...candidates]
+      .sort((a, b) => (b.projectedVotes ?? 0) - (a.projectedVotes ?? 0))
+      .forEach((c, i) => pdfRankMap.set(c.id, i + 1));
+    const candRows = candidates.map(c => {
+      const pdfViab = viabilityLabel(c.viabilityScore);
+      const pdfShowRank = c.viabilityScore !== undefined && c.viabilityScore < 45 && !!c.projectedVotes;
+      const pdfLabel = pdfShowRank ? `${pdfRankMap.get(c.id)}º lugar` : pdfViab.label;
+      const pdfColor = pdfShowRank ? "#6b7280" : pdfViab.color;
+      return `
       <tr>
         <td><span style="display:inline-block;width:10px;height:10px;background:${c.partyColorHex ?? "#4ade80"};margin-right:6px;"></span>${c.candidateName}</td>
         <td>${c.partyAcronym ?? "—"}</td>
@@ -277,8 +297,9 @@ export default function Cenarios() {
         <td style="color:#dc2626">${c.baseRejection ?? "—"}%</td>
         <td>${c.projectedVotes ? c.projectedVotes.toLocaleString("pt-BR") : "—"}</td>
         <td>${c.projectedPct?.toFixed(1) ?? "—"}%</td>
-        <td style="font-weight:700;color:${viabilityLabel(c.viabilityScore).color}">${viabilityLabel(c.viabilityScore).label}</td>
-      </tr>`).join("");
+        <td style="font-weight:700;color:${pdfColor}">${pdfLabel}</td>
+      </tr>`;
+    }).join("");
 
     const spectrumRows = SPECTRUM_LABELS.map(s => {
       const electVal = (selected as Record<string, unknown>)[s.key] as number | undefined;
@@ -435,8 +456,10 @@ ${aiText ? `
     color: c.partyColorHex ?? CHART_COLORS[i % CHART_COLORS.length],
   }));
 
-  const projectionData = candidates
-    .filter(c => c.projectedVotes)
+  const projectionDataAll = candidates.filter(c => c.projectedVotes);
+  const projectionData = projectionDataAll
+    .sort((a, b) => (b.projectedVotes ?? 0) - (a.projectedVotes ?? 0))
+    .slice(0, 10)
     .map((c, i) => ({
       name: c.candidateName.split(" ")[0],
       votos: c.projectedVotes ?? 0,
@@ -463,11 +486,18 @@ ${aiText ? `
     { name: "Nulos/Brancos", value: selected.estimatedNullBlank ?? 8, color: "#fbbf24" },
   ] : [];
 
-  const viabilityData = candidates.map((c, i) => ({
-    name: c.candidateName.split(" ")[0],
-    viabilidade: c.viabilityScore ?? 0,
-    color: c.partyColorHex ?? CHART_COLORS[i % CHART_COLORS.length],
-  })).sort((a, b) => b.viabilidade - a.viabilidade);
+  const viabilityData = (() => {
+    const sorted = [...candidates].sort((a, b) => (b.projectedVotes ?? 0) - (a.projectedVotes ?? 0));
+    const rankMapViab = new Map<string, number>();
+    sorted.forEach((c, i) => rankMapViab.set(c.id, i + 1));
+    return candidates.map((c, i) => ({
+      name: c.candidateName.split(" ")[0],
+      viabilidade: c.viabilityScore ?? 0,
+      color: c.partyColorHex ?? CHART_COLORS[i % CHART_COLORS.length],
+      rank: rankMapViab.get(c.id),
+      projectedVotes: c.projectedVotes,
+    })).sort((a, b) => b.viabilidade - a.viabilidade);
+  })();
 
   // ─── render ───────────────────────────────────────────────────────────────────
   return (
@@ -537,6 +567,7 @@ ${aiText ? `
               </div>
               <div className="font-mono-mil text-[10px] text-green-700 mt-0.5">
                 {selected.officeName} · {selected.jurisdictionName} {selected.jurisdictionUf ? `(${selected.jurisdictionUf})` : ""} · {fmtNum(selected.totalElectorate)} eleitores
+                {selected.seatsTotal ? <span className="ml-2 text-amber-600">· {selected.seatsTotal} vaga{selected.seatsTotal > 1 ? "s" : ""}</span> : null}
               </div>
             </div>
             <div className="flex gap-2 flex-wrap">
@@ -652,13 +683,22 @@ ${aiText ? `
                         <th className="text-center">♂/♀</th>
                         <th className="text-center">Votos Proj.</th>
                         <th className="text-center">% Válidos</th>
-                        <th className="text-center">Viabilidade</th>
+                        <th className="text-center" title="Baseado na posição relativa às vagas disponíveis após calcular projeção">Viabilidade ⓘ</th>
                         <th className="text-center">Ações</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {candidates.map(c => {
+                      {(() => {
+                        const rankMap = new Map<string, number>();
+                        [...candidates]
+                          .sort((a, b) => (b.projectedVotes ?? 0) - (a.projectedVotes ?? 0))
+                          .forEach((c, i) => rankMap.set(c.id, i + 1));
+                        return candidates.map(c => {
                         const viab = viabilityLabel(c.viabilityScore);
+                        const rank = rankMap.get(c.id);
+                        const showRank = c.viabilityScore !== undefined && c.viabilityScore < 45 && !!c.projectedVotes;
+                        const displayLabel = showRank ? `${rank}º lugar` : viab.label;
+                        const displayColor = showRank ? "#6b7280" : viab.color;
                         return (
                           <tr key={c.id}>
                             <td>
@@ -677,7 +717,7 @@ ${aiText ? `
                             <td className="text-center font-mono-mil text-[9px] text-green-700">{n(c.voterPctMale, 0)} / {n(c.voterPctFemale, 0)}</td>
                             <td className="text-center font-rajdhani font-bold text-base text-amber-400">{c.projectedVotes ? c.projectedVotes.toLocaleString("pt-BR") : "—"}</td>
                             <td className="text-center font-rajdhani font-bold text-base text-green-300">{c.projectedPct ? `${c.projectedPct.toFixed(1)}%` : "—"}</td>
-                            <td className="text-center font-rajdhani font-bold text-xs" style={{ color: viab.color }}>{viab.label}</td>
+                            <td className="text-center font-rajdhani font-bold text-xs" style={{ color: displayColor }}>{displayLabel}</td>
                             <td className="text-center">
                               <div className="flex gap-1 justify-center">
                                 <button onClick={() => { setEditingCandidate(c); setCandidateForm({ ...c }); setShowCandidateForm(true); }} className="font-mono-mil text-[8px] text-green-700 hover:text-green-400">[E]</button>
@@ -686,7 +726,8 @@ ${aiText ? `
                             </td>
                           </tr>
                         );
-                      })}
+                        });
+                      })()}
                       {candidates.length === 0 && (
                         <tr><td colSpan={11} className="text-center py-6 text-green-800 font-mono-mil text-xs">NENHUM CANDIDATO — CLIQUE EM + CANDIDATO</td></tr>
                       )}
@@ -723,8 +764,13 @@ ${aiText ? `
                 {/* Projeção de votos */}
                 {projectionData.length > 0 && (
                   <div className="mil-card p-4">
-                    <h3 className="font-rajdhani font-bold text-sm text-green-400 mb-3">PROJEÇÃO DE VOTOS VÁLIDOS</h3>
-                    <div className="h-52">
+                    <div className="flex items-center justify-between mb-3">
+                      <h3 className="font-rajdhani font-bold text-sm text-green-400">PROJEÇÃO DE VOTOS VÁLIDOS</h3>
+                      {projectionDataAll.length > 10 && (
+                        <span className="font-mono text-xs text-gray-500">top 10 de {projectionDataAll.length} candidatos</span>
+                      )}
+                    </div>
+                    <div style={{ height: `${Math.max(160, projectionData.length * 32)}px` }}>
                       <ResponsiveContainer width="100%" height="100%">
                         <BarChart data={projectionData} layout="vertical" margin={{ top: 0, right: 40, left: 40, bottom: 0 }}>
                           <XAxis type="number" tick={{ fill: "#4ade80", fontSize: 9, fontFamily: "IBM Plex Mono" }} tickFormatter={v => v.toLocaleString("pt-BR")} />
@@ -766,11 +812,14 @@ ${aiText ? `
                     <div className="space-y-2">
                       {viabilityData.map((d, i) => {
                         const viab = viabilityLabel(d.viabilidade);
+                        const chartShowRank = d.viabilidade < 45 && !!d.projectedVotes;
+                        const chartLabel = chartShowRank ? `${d.rank}º lugar` : viab.label;
+                        const chartColor = chartShowRank ? "#6b7280" : viab.color;
                         return (
                           <div key={i}>
                             <div className="flex items-center justify-between mb-1">
                               <span className="font-mono-mil text-[11px] text-green-300">{d.name}</span>
-                              <span className="font-rajdhani font-bold text-sm" style={{ color: viab.color }}>{viab.label}</span>
+                              <span className="font-rajdhani font-bold text-sm" style={{ color: chartColor }}>{chartLabel}</span>
                             </div>
                             <div className="mil-progress h-4">
                               <div className="h-full" style={{ width: `${d.viabilidade}%`, background: `linear-gradient(90deg, ${d.color}40, ${d.color})` }} />
@@ -853,6 +902,68 @@ ${aiText ? `
           {/* Tab: ANÁLISE IA */}
           {tab === "ia" && (
             <div className="flex-1 overflow-y-auto space-y-3" ref={aiRef}>
+
+              {/* Contexto adicional */}
+              <div className="mil-card p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-rajdhani font-bold text-sm text-green-400">◎ CONTEXTO ADICIONAL</h3>
+                  <button
+                    disabled={contextLoading}
+                    onClick={async () => {
+                      if (!selected) return;
+                      setContextLoading(true);
+                      try {
+                        const res = await fetch("/api/scenario-analyses/generate-context", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            jurisdictionId: selected.jurisdictionId,
+                            officeId: selected.officeId,
+                            electionYear: new Date().getFullYear() + 1,
+                            candidateNames: candidates.map(c => c.candidateName),
+                          }),
+                        });
+                        const data = await res.json();
+                        if (data.context) {
+                          setAdditionalContext(data.context);
+                          setContextSaved(false);
+                        }
+                      } finally {
+                        setContextLoading(false);
+                      }
+                    }}
+                    className="mil-btn text-xs border-green-800 text-green-400 hover:bg-green-900/20 disabled:opacity-40"
+                  >
+                    {contextLoading ? "⟳ GERANDO..." : "⚡ GERAR IA"}
+                  </button>
+                </div>
+                <textarea
+                  value={additionalContext}
+                  onChange={e => { setAdditionalContext(e.target.value); setContextSaved(false); }}
+                  rows={5}
+                  placeholder="Pesquisas eleitorais recentes, alianças regionais, escândalos, eventos políticos relevantes para este pleito..."
+                  className="w-full bg-black/40 border border-green-900/40 text-green-200 font-mono text-xs p-2 resize-y focus:outline-none focus:border-green-700/60 placeholder-green-900"
+                />
+                <div className="flex items-center justify-between">
+                  <p className="font-mono-mil text-[9px] text-green-800">Este contexto será incluído no prompt da análise IA e salvo para uso futuro.</p>
+                  <button
+                    onClick={async () => {
+                      if (!selected) return;
+                      await fetch(`/api/scenario-analyses/${selected.id}/save-context`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ additionalContext }),
+                      });
+                      setContextSaved(true);
+                      setTimeout(() => setContextSaved(false), 3000);
+                    }}
+                    className="mil-btn text-xs border-green-900 text-green-600 hover:bg-green-900/20"
+                  >
+                    {contextSaved ? "✓ SALVO" : "💾 SALVAR"}
+                  </button>
+                </div>
+              </div>
+
               {/* Header IA */}
               <div className="mil-card p-3 flex items-center justify-between">
                 <div>
@@ -972,7 +1083,11 @@ ${aiText ? `
               {/* Eleitorado */}
               <div className="border border-green-900/30 p-3">
                 <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">PARÂMETROS DO ELEITORADO</div>
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                  <div>
+                    <label className="block font-rajdhani text-[10px] text-amber-600 tracking-widest uppercase mb-1" title="Número de vagas em disputa neste pleito">Vagas em Disputa ★</label>
+                    <input type="number" min="1" className="mil-input w-full" style={{ borderBottomColor: "#d97706" }} value={analysisForm.seatsTotal ?? 1} onChange={e => setAnalysisForm(f => ({...f, seatsTotal: e.target.value === "" ? 1 : Number(e.target.value)}))} placeholder="1" />
+                  </div>
                   <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Eleitorado Total</label><input type="number" className="mil-input w-full" value={analysisForm.totalElectorate ?? ""} onChange={e => setAnalysisForm(f => ({...f, totalElectorate: e.target.value === "" ? undefined : Number(e.target.value)}))} placeholder="1000000" /></div>
                   <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Comparecimento (%)</label><input type="number" step="0.1" className="mil-input w-full" value={analysisForm.estimatedTurnout ?? ""} onChange={e => setAnalysisForm(f => ({...f, estimatedTurnout: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
                   <div><label className="block font-rajdhani text-[10px] text-green-700 tracking-widest uppercase mb-1">Abstenção (%)</label><input type="number" step="0.1" className="mil-input w-full" value={analysisForm.estimatedAbstention ?? ""} onChange={e => setAnalysisForm(f => ({...f, estimatedAbstention: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
@@ -1064,9 +1179,40 @@ ${aiText ? `
               <div className="border border-green-900/30 p-3">
                 <div className="font-rajdhani font-bold text-xs text-green-500 tracking-widest mb-3">INDICADORES ELEITORAIS (da pesquisa)</div>
                 <div className="grid grid-cols-3 gap-3">
-                  <div><label className="block font-rajdhani text-[10px] text-green-600 tracking-widest uppercase mb-1">Intenção de Voto (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseVotingIntention ?? ""} onChange={e => setCandidateForm(f => ({...f, baseVotingIntention: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] tracking-widest uppercase mb-1" style={{ color: "#34d399" }}>Aprovação (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseApproval ?? ""} onChange={e => setCandidateForm(f => ({...f, baseApproval: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
-                  <div><label className="block font-rajdhani text-[10px] text-red-600 tracking-widest uppercase mb-1">Rejeição (%)</label><input type="number" step="0.1" className="mil-input w-full" value={candidateForm.baseRejection ?? ""} onChange={e => setCandidateForm(f => ({...f, baseRejection: e.target.value === "" ? undefined : Number(e.target.value)}))} /></div>
+                  <div>
+                    <label
+                      className="block font-rajdhani text-[10px] text-green-600 tracking-widest uppercase mb-1 cursor-help"
+                      title="% de eleitores que votariam neste candidato hoje. Usado na projeção de votos — campo obrigatório para o cálculo."
+                    >Intenção de Voto (%) ★</label>
+                    <input type="number" step="0.1" className="mil-input w-full" style={{ borderBottomColor: "#4ade80" }}
+                      value={candidateForm.baseVotingIntention ?? ""}
+                      onChange={e => setCandidateForm(f => ({...f, baseVotingIntention: e.target.value === "" ? undefined : Number(e.target.value)}))}
+                      placeholder="ex: 35.0" />
+                    <p className="font-mono-mil text-[8px] text-green-800 mt-0.5">Base do cálculo de votos projetados</p>
+                  </div>
+                  <div>
+                    <label
+                      className="block font-rajdhani text-[10px] tracking-widest uppercase mb-1 cursor-help"
+                      style={{ color: "#34d399" }}
+                      title="% de eleitores que aprovam o candidato ou sua gestão. Indica o teto eleitoral potencial — pode ser maior que a intenção de voto."
+                    >Aprovação (%)</label>
+                    <input type="number" step="0.1" className="mil-input w-full"
+                      value={candidateForm.baseApproval ?? ""}
+                      onChange={e => setCandidateForm(f => ({...f, baseApproval: e.target.value === "" ? null : Number(e.target.value)}))}
+                      placeholder="ex: 52.0" />
+                    <p className="font-mono-mil text-[8px] mt-0.5" style={{ color: "#1e5c3a" }}>Teto eleitoral potencial</p>
+                  </div>
+                  <div>
+                    <label
+                      className="block font-rajdhani text-[10px] text-red-600 tracking-widest uppercase mb-1 cursor-help"
+                      title="% de eleitores que jamais votariam neste candidato. Define o piso de resistência — limita o crescimento da intenção de voto."
+                    >Rejeição (%)</label>
+                    <input type="number" step="0.1" className="mil-input w-full"
+                      value={candidateForm.baseRejection ?? ""}
+                      onChange={e => setCandidateForm(f => ({...f, baseRejection: e.target.value === "" ? null : Number(e.target.value)}))}
+                      placeholder="ex: 18.0" />
+                    <p className="font-mono-mil text-[8px] text-red-900 mt-0.5">Piso de resistência eleitoral</p>
+                  </div>
                 </div>
               </div>
 

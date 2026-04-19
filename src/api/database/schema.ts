@@ -514,6 +514,8 @@ export const scenarioAnalysis = sqliteTable("scenario_analysis", {
   // Resultado da análise IA
   aiAnalysis: text("ai_analysis"),                       // Texto completo da análise IA (Markdown)
   aiGeneratedAt: integer("ai_generated_at", { mode: "timestamp" }),
+  additionalContext: text("additional_context"),          // Contexto adicional do analista (pesquisas, alianças, etc.)
+  seatsTotal: integer("seats_total").default(1),          // Vagas em disputa neste cenário
 
   status: text("status", { enum: ["RASCUNHO", "ATIVO", "ARQUIVADO"] }).notNull().default("RASCUNHO"),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),

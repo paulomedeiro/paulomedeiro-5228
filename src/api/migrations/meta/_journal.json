@@ -64,6 +64,27 @@
       "when": 1774715030808,
       "tag": "0008_previous_the_santerians",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1774800000000,
+      "tag": "0009_simulator",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1774900000000,
+      "tag": "0010_additional_context",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1775000000000,
+      "tag": "0011_seats_total",
+      "breakpoints": true
     }
   ]
 }

@@ -1244,7 +1244,7 @@ app.post("/scenario-analyses", authenticatedOnly, rolesRequired("SUPERADMIN", "A
     "totalElectorate","estimatedTurnout","estimatedAbstention","estimatedNullBlank","estimatedValidVotes",
     "pctMale","pctFemale","pctYouth","pctElderly",
     "pctFarLeft","pctLeft","pctCenterLeft","pctCenter","pctCenterRight","pctRight","pctFarRight",
-    "pctIdeologicalVote","pctCandidateVote","pctPartyVote"];
+    "pctIdeologicalVote","pctCandidateVote","pctPartyVote","seatsTotal"];
   const safe = Object.fromEntries(SCENARIO_FIELDS.filter(k => k in body && body[k] !== undefined).map(k => [k, body[k]]));
   await db.insert(schema.scenarioAnalysis).values({ id, ...safe, createdByUserId: u?.id });
   await logAction(db, { userId: u?.id, userEmail: u?.email, action: "CREATE", entity: "scenario_analysis", entityId: id });
@@ -1259,7 +1259,7 @@ app.put("/scenario-analyses/:id", authenticatedOnly, rolesRequired("SUPERADMIN",
     "totalElectorate","estimatedTurnout","estimatedAbstention","estimatedNullBlank","estimatedValidVotes",
     "pctMale","pctFemale","pctYouth","pctElderly",
     "pctFarLeft","pctLeft","pctCenterLeft","pctCenter","pctCenterRight","pctRight","pctFarRight",
-    "pctIdeologicalVote","pctCandidateVote","pctPartyVote"];
+    "pctIdeologicalVote","pctCandidateVote","pctPartyVote","seatsTotal"];
   const safe = Object.fromEntries(SCENARIO_FIELDS.filter(k => k in body && body[k] !== undefined).map(k => [k, body[k]]));
   await db.update(schema.scenarioAnalysis)
     .set({ ...safe, updatedAt: new Date() })
@@ -1428,6 +1428,18 @@ app.post("/scenario-analyses/:id/calculate", authenticatedOnly, rolesRequired("S
   const [analysis] = await db.select().from(schema.scenarioAnalysis).where(eq(schema.scenarioAnalysis.id, id));
   if (!analysis) return c.json({ error: "Não encontrado" }, 404);
 
+  // Buscar vagas: 1º usa campo direto do cenário, 2º busca na tabela election, 3º fallback=1
+  let seatsTotal = analysis.seatsTotal ?? 0;
+  if (!seatsTotal) {
+    const electionConditions = [
+      eq(schema.election.officeId, analysis.officeId),
+      eq(schema.election.jurisdictionId, analysis.jurisdictionId),
+    ];
+    if (analysis.electionCycleId) electionConditions.push(eq(schema.election.electionCycleId, analysis.electionCycleId));
+    const [linkedElection] = await db.select().from(schema.election).where(and(...electionConditions)).limit(1);
+    seatsTotal = linkedElection?.seatsTotal ?? 1;
+  }
+
   const candidates = await db
     .select().from(schema.scenarioAnalysisCandidate)
     .where(eq(schema.scenarioAnalysisCandidate.scenarioAnalysisId, id));
@@ -1438,24 +1450,58 @@ app.post("/scenario-analyses/:id/calculate", authenticatedOnly, rolesRequired("S
   const totalVoters = Math.round(electorate * turnoutPct);
   const validVotes = Math.round(totalVoters * (1 - nullBlankPct));
 
-  // Distribuir votos válidos proporcionalmente à intenção de voto
+  // Etapa 1: calcular projectedPct para todos os candidatos
   const totalIntention = candidates.reduce((s, c) => s + (c.baseVotingIntention ?? 0), 0);
-
-  for (const cand of candidates) {
+  const withProjection = candidates.map(cand => {
     const intention = cand.baseVotingIntention ?? 0;
     const sharePct = totalIntention > 0 ? intention / totalIntention : 0;
     const projectedVotes = Math.round(validVotes * sharePct);
     const projectedPct = validVotes > 0 ? (projectedVotes / validVotes) * 100 : 0;
+    return { ...cand, projectedVotes, projectedPct };
+  });
 
-    // Viability score: considera intenção (40%), aprovação (30%), rejeição (20% negativa), tendência
-    const rejection = cand.baseRejection ?? 0;
-    const approval = cand.baseApproval ?? 0;
-    const viability = Math.max(0, Math.min(100,
-      (intention * 0.4) + (approval * 0.3) - (rejection * 0.2) + 10
-    ));
+  // Etapa 2: ordenar por projectedPct para determinar posição relativa às vagas
+  const sorted = [...withProjection].sort((a, b) => b.projectedPct - a.projectedPct);
+  const cutoffPct = sorted[seatsTotal - 1]?.projectedPct ?? 0; // pct do último eleito
 
+  // Etapa 3: calcular viabilityScore baseado na posição em relação às vagas
+  const viabilityMap = new Map<string, number>();
+  sorted.forEach((cand, idx) => {
+    const rank = idx + 1; // 1-indexed
+    let score: number;
+
+    if (rank <= seatsTotal) {
+      // Dentro das vagas
+      const pctAboveCutoff = cand.projectedPct - cutoffPct;
+      if (pctAboveCutoff >= 5) {
+        // Folga confortável: score entre 80-100 proporcional ao rank
+        score = Math.round(100 - (rank - 1) * (20 / Math.max(seatsTotal, 1)));
+      } else {
+        // Na margem: score entre 45-79
+        score = Math.round(70 - (rank - 1) * (25 / Math.max(seatsTotal, 1)));
+      }
+    } else {
+      // Fora das vagas
+      const pctBehindCutoff = cutoffPct - cand.projectedPct;
+      if (pctBehindCutoff <= 3) {
+        score = 30; // BAIXA — fora por margem pequena
+      } else {
+        score = Math.max(5, Math.round(20 - (pctBehindCutoff - 3) * 2)); // INVIÁVEL
+      }
+    }
+
+    viabilityMap.set(cand.id, Math.max(0, Math.min(100, score)));
+  });
+
+  // Etapa 4: persistir resultados
+  for (const cand of withProjection) {
+    const viabilityScore = viabilityMap.get(cand.id) ?? 0;
     await db.update(schema.scenarioAnalysisCandidate)
-      .set({ projectedVotes, projectedPct: Math.round(projectedPct * 10) / 10, viabilityScore: Math.round(viability * 10) / 10 })
+      .set({
+        projectedVotes: cand.projectedVotes,
+        projectedPct: Math.round(cand.projectedPct * 10) / 10,
+        viabilityScore: Math.round(viabilityScore * 10) / 10,
+      })
       .where(eq(schema.scenarioAnalysisCandidate.id, cand.id));
   }
 
@@ -1478,8 +1524,13 @@ app.post("/scenario-analyses/:id/ai-analysis", authenticatedOnly, async (c) => {
   const db = drizzle(c.env.DB, { schema });
   const id = c.req.param("id");
 
+  const body = await c.req.json().catch(() => ({}));
+  const contextFromRequest: string = body.additionalContext ?? "";
+
   const [analysis] = await db.select().from(schema.scenarioAnalysis).where(eq(schema.scenarioAnalysis.id, id));
   if (!analysis) return c.json({ error: "Não encontrado" }, 404);
+
+  const contextToUse = contextFromRequest.trim() || (analysis.additionalContext ?? "").trim();
 
   const candidates = await db.select().from(schema.scenarioAnalysisCandidate)
     .where(eq(schema.scenarioAnalysisCandidate.scenarioAnalysisId, id))
@@ -1575,7 +1626,7 @@ ${analysis.description ? `**Descrição:** ${analysis.description}` : ""}
 ## CANDIDATOS
 
 ${candBlock}
-
+${contextToUse ? `\n---\n\n## CONTEXTO ADICIONAL FORNECIDO PELO ANALISTA\n\n${contextToUse}\n` : ""}
 ---
 
 ## INSTRUÇÕES DE ANÁLISE
@@ -1629,11 +1680,77 @@ Seja técnico, direto e fundamentado nos dados. Escreva em português do Brasil 
 // ── Salvar análise IA no banco ────────────────────────────────────────────────
 app.post("/scenario-analyses/:id/save-ai", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
   const db = drizzle(c.env.DB, { schema });
-  const { aiAnalysis } = await c.req.json();
+  const { aiAnalysis, additionalContext } = await c.req.json();
   await db.update(schema.scenarioAnalysis)
-    .set({ aiAnalysis, aiGeneratedAt: new Date(), updatedAt: new Date() })
+    .set({
+      aiAnalysis,
+      ...(additionalContext !== undefined ? { additionalContext } : {}),
+      aiGeneratedAt: new Date(),
+      updatedAt: new Date(),
+    })
     .where(eq(schema.scenarioAnalysis.id, c.req.param("id")));
   return c.json({ success: true });
+});
+
+// ── Salvar contexto adicional ─────────────────────────────────────────────────
+app.post("/scenario-analyses/:id/save-context", authenticatedOnly, rolesRequired("SUPERADMIN", "ADMIN", "ANALISTA"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const { additionalContext } = await c.req.json();
+  await db.update(schema.scenarioAnalysis)
+    .set({ additionalContext, updatedAt: new Date() })
+    .where(eq(schema.scenarioAnalysis.id, c.req.param("id")));
+  return c.json({ success: true });
+});
+
+// ── Gerar contexto adicional via IA (Perplexity) ──────────────────────────────
+app.post("/scenario-analyses/generate-context", authenticatedOnly, async (c) => {
+  const { jurisdictionId, officeId, electionYear, candidateNames } = await c.req.json();
+
+  const db = drizzle(c.env.DB, { schema });
+  const [jurisdiction] = jurisdictionId
+    ? await db.select().from(schema.jurisdiction).where(eq(schema.jurisdiction.id, jurisdictionId))
+    : [];
+  const [office] = officeId
+    ? await db.select().from(schema.office).where(eq(schema.office.id, officeId))
+    : [];
+
+  const location = jurisdiction?.name ?? jurisdictionId ?? "Brasil";
+  const officeName = office?.name ?? officeId ?? "cargo";
+  const year = electionYear ?? new Date().getFullYear();
+  const candidates = Array.isArray(candidateNames) && candidateNames.length > 0
+    ? `Candidatos em disputa: ${candidateNames.join(", ")}.`
+    : "";
+
+  const prompt = `Você é um analista político especializado em eleições brasileiras. Pesquise e resuma em texto corrido (sem Markdown, sem negrito, sem listas, sem referências numéricas) as informações mais relevantes sobre o contexto eleitoral atual para a eleição de ${officeName} em ${location} nas eleições de ${year}.
+
+${candidates}
+
+Inclua: pesquisas eleitorais recentes disponíveis, alianças e coligações regionais relevantes, principais escândalos ou denúncias que possam impactar candidatos, eventos políticos recentes na região, forças e movimentos políticos locais com influência no pleito.
+
+Seja objetivo e factual. Não inclua notas de rodapé, colchetes ou citações numéricas. Se não encontrar informações suficientes, indique isso claramente.`;
+
+  const openai = createOpenAI({
+    baseURL: c.env.AI_GATEWAY_BASE_URL,
+    apiKey: c.env.AI_GATEWAY_API_KEY,
+  });
+
+  const { text } = await generateText({
+    model: openai.chat("perplexity/sonar"),
+    messages: [{ role: "user", content: prompt }],
+    maxTokens: 800,
+  });
+
+  // Sanitizar markdown e referências
+  let clean = text;
+  clean = clean.replace(/\[\d+(?:,\s*\d+)*\]/g, "");
+  clean = clean.replace(/\*{1,2}([^*\n]+)\*{1,2}/g, "$1");
+  clean = clean.replace(/_{1,2}([^_\n]+)_{1,2}/g, "$1");
+  clean = clean.replace(/^#{1,6}\s+/gm, "");
+  clean = clean.replace(/^\s*\d+\.\s+/gm, "");
+  clean = clean.replace(/^\s*[-*]\s+/gm, "");
+  clean = clean.replace(/\n{3,}/g, "\n\n").trim();
+
+  return c.json({ context: clean });
 });
 
 // =========================================================

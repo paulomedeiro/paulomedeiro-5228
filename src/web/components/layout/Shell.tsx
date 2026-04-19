@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { Link, useLocation } from "wouter";
 import { authClient, ROLE_LABELS, ROLE_COLORS } from "../../lib/auth";
+import { useRefreshInterval } from "../../lib/refresh-context";
 
 const navGroups = [
   {
@@ -58,6 +59,7 @@ export function Shell({ children, user }: ShellProps) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [time, setTime] = useState(new Date());
   const [alerts, setAlerts] = useState(0);
+  const { refreshInterval } = useRefreshInterval();
 
   useEffect(() => {
     const t = setInterval(() => setTime(new Date()), 1000);
@@ -65,18 +67,22 @@ export function Shell({ children, user }: ShellProps) {
   }, []);
 
   useEffect(() => {
+    // Carga inicial de alertas — sempre
     fetch("/api/dashboard/stats")
       .then(r => r.json())
       .then(data => setAlerts(data.unreadAlerts ?? 0))
       .catch(() => {});
+
+    // Polling de alertas só quando auto-refresh está ativo (não OFF)
+    if (refreshInterval === 0) return;
     const interval = setInterval(() => {
       fetch("/api/dashboard/stats")
         .then(r => r.json())
         .then(data => setAlerts(data.unreadAlerts ?? 0))
         .catch(() => {});
-    }, 30000);
+    }, Math.max(30000, refreshInterval));
     return () => clearInterval(interval);
-  }, []);
+  }, [refreshInterval]);
 
   const role = user?.role as keyof typeof ROLE_LABELS | undefined;
   const isAdmin = ["SUPERADMIN", "ADMIN"].includes(user?.role ?? "");
