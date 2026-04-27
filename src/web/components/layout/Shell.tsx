@@ -18,6 +18,7 @@ const navGroups = [
       { path: "/cenarios", label: "Análise de Cenários", icon: "◎", desc: "Cenários Eleitorais" },
       { path: "/simulador", label: "Simulador IA", icon: "⟁", desc: "Simulador Eleitoral IA" },
       { path: "/fakenews", label: "Fake News", icon: "⚠", desc: "Fake News & Desinformação" },
+      { path: "/influenciadores", label: "Influenciadores", icon: "◉", desc: "Monitoramento de Influenciadores Digitais" },
       { path: "/rede", label: "Rede de Inteligência", icon: "⬡", desc: "Grafo de Relacionamentos" },
       { path: "/candidatos", label: "Perfis de Campo", icon: "◉", desc: "Candidatos" },
       { path: "/pessoas", label: "Banco de Pessoas", icon: "◑", desc: "Pessoas" },

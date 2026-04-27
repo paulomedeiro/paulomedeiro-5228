@@ -22,6 +22,7 @@ import Logs from "./pages/logs";
 import Modelos from "./pages/modelos";
 import Simulador from "./pages/simulador";
 import Rede from "./pages/rede";
+import Influenciadores from "./pages/influenciadores";
 
 function ProtectedRoute({
   component: Component,
@@ -131,6 +132,9 @@ function App() {
         </Route>
         <Route path="/rede">
           <ProtectedRoute component={Rede} user={user} />
+        </Route>
+        <Route path="/influenciadores">
+          <ProtectedRoute component={Influenciadores} user={user} />
         </Route>
         <Route>
           <Redirect to="/" />

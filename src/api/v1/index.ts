@@ -932,4 +932,279 @@ v1.get("/dashboard/stats", requireScope("read"), async (c) => {
   });
 });
 
+
+// =========================================================
+// INFLUENCIADORES — Monitoramento de infrações eleitorais
+// =========================================================
+
+v1.get("/influencers", requireScope("read"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const { platform, riskLevel, status, page = "1", limit = "50" } = c.req.query();
+  const pg = paginate(null, Number(page), Number(limit));
+  const conds: ReturnType<typeof eq>[] = [];
+  if (platform) conds.push(eq(schema.influencer.platform, platform as typeof schema.influencer.platform._.data));
+  if (riskLevel) conds.push(eq(schema.influencer.riskLevel, riskLevel as typeof schema.influencer.riskLevel._.data));
+  if (status) conds.push(eq(schema.influencer.monitoringStatus, status as typeof schema.influencer.monitoringStatus._.data));
+  const [data, totals] = await Promise.all([
+    db.select().from(schema.influencer).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.influencer.riskScore)).limit(pg.limit).offset(pg.offset),
+    db.select({ count: count() }).from(schema.influencer).where(conds.length ? and(...conds) : undefined),
+  ]);
+  return c.json(paginatedResponse(data, totals[0].count, pg.page, pg.limit));
+});
+
+v1.get("/influencers/:id", requireScope("read"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  const [row] = await db.select().from(schema.influencer).where(eq(schema.influencer.id, id));
+  if (!row) return c.json({ error: "Not found" }, 404);
+  const [posts, ads, reports] = await Promise.all([
+    db.select().from(schema.influencerPost).where(eq(schema.influencerPost.influencerId, id)).orderBy(desc(schema.influencerPost.publishedAt)).limit(20),
+    db.select().from(schema.influencerAdLibrary).where(eq(schema.influencerAdLibrary.influencerId, id)).orderBy(desc(schema.influencerAdLibrary.collectedAt)).limit(20),
+    db.select().from(schema.influencerReport).where(eq(schema.influencerReport.influencerId, id)).orderBy(desc(schema.influencerReport.createdAt)),
+  ]);
+  return c.json({ ...row, posts, ads, reports });
+});
+
+v1.post("/influencers", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = crypto.randomUUID();
+  const body = await c.req.json();
+  await db.insert(schema.influencer).values({ id, ...body, createdAt: new Date(), updatedAt: new Date() });
+  return c.json({ id }, 201);
+});
+
+v1.put("/influencers/:id", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  await db.update(schema.influencer).set({ ...body, updatedAt: new Date() }).where(eq(schema.influencer.id, c.req.param("id")));
+  return c.json({ ok: true });
+});
+
+v1.delete("/influencers/:id", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  await db.delete(schema.influencerReport).where(eq(schema.influencerReport.influencerId, id));
+  await db.delete(schema.influencerAdLibrary).where(eq(schema.influencerAdLibrary.influencerId, id));
+  await db.delete(schema.influencerPost).where(eq(schema.influencerPost.influencerId, id));
+  await db.delete(schema.influencer).where(eq(schema.influencer.id, id));
+  return c.json({ ok: true });
+});
+
+// Posts
+v1.get("/influencers/:id/posts", requireScope("read"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  const { legalClassification, reviewStatus, page = "1", limit = "50" } = c.req.query();
+  const pg = paginate(null, Number(page), Number(limit));
+  const conds: ReturnType<typeof eq>[] = [eq(schema.influencerPost.influencerId, id)];
+  if (legalClassification) conds.push(eq(schema.influencerPost.legalClassification, legalClassification as typeof schema.influencerPost.legalClassification._.data));
+  if (reviewStatus) conds.push(eq(schema.influencerPost.reviewStatus, reviewStatus as typeof schema.influencerPost.reviewStatus._.data));
+  const [data, totals] = await Promise.all([
+    db.select().from(schema.influencerPost).where(and(...conds)).orderBy(desc(schema.influencerPost.publishedAt)).limit(pg.limit).offset(pg.offset),
+    db.select({ count: count() }).from(schema.influencerPost).where(and(...conds)),
+  ]);
+  return c.json(paginatedResponse(data, totals[0].count, pg.page, pg.limit));
+});
+
+v1.post("/influencers/:id/posts", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const pid = crypto.randomUUID();
+  const body = await c.req.json();
+  const influencerId = c.req.param("id");
+  // Auto-detect pre-campaign: before 2026-08-16
+  const publishedAt = body.publishedAt ? new Date(body.publishedAt) : null;
+  const campaignStart = new Date("2026-08-16");
+  const isPreCampaign = publishedAt ? publishedAt < campaignStart : false;
+  await db.insert(schema.influencerPost).values({ id: pid, influencerId, ...body, isPreCampaign, createdAt: new Date(), updatedAt: new Date() });
+  return c.json({ id: pid }, 201);
+});
+
+v1.put("/influencers/:id/posts/:postId", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  await db.update(schema.influencerPost).set({ ...body, updatedAt: new Date() }).where(eq(schema.influencerPost.id, c.req.param("postId")));
+  return c.json({ ok: true });
+});
+
+v1.delete("/influencers/:id/posts/:postId", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.influencerPost).where(eq(schema.influencerPost.id, c.req.param("postId")));
+  return c.json({ ok: true });
+});
+
+v1.post("/influencers/:id/posts/:postId/preserve", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const postId = c.req.param("postId");
+  const [post] = await db.select().from(schema.influencerPost).where(eq(schema.influencerPost.id, postId));
+  if (!post) return c.json({ error: "Not found" }, 404);
+  // Generate SHA-256 hash of the post data
+  const data = JSON.stringify({ url: post.postUrl, caption: post.caption, publishedAt: post.publishedAt, preservedAt: new Date().toISOString() });
+  const encoder = new TextEncoder();
+  const hashBuffer = await crypto.subtle.digest("SHA-256", encoder.encode(data));
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  const hash = hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
+  const snapshotUrl = post.postUrl ? `https://web.archive.org/save/${post.postUrl}` : undefined;
+  await db.update(schema.influencerPost).set({
+    preservedAt: new Date(),
+    preservedHash: hash,
+    preservedSnapshotUrl: snapshotUrl ?? post.preservedSnapshotUrl,
+    updatedAt: new Date(),
+  }).where(eq(schema.influencerPost.id, postId));
+  return c.json({ hash, preservedAt: new Date().toISOString(), snapshotUrl });
+});
+
+v1.post("/influencers/:id/posts/:postId/ai-analyze", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const postId = c.req.param("postId");
+  const influencerId = c.req.param("id");
+  const [post] = await db.select().from(schema.influencerPost).where(eq(schema.influencerPost.id, postId));
+  const [inf] = await db.select().from(schema.influencer).where(eq(schema.influencer.id, influencerId));
+  if (!post || !inf) return c.json({ error: "Not found" }, 404);
+  const ai = c.env.AI;
+  const prompt = `Você é um especialista em Direito Eleitoral Brasileiro. Analise o seguinte post de um influenciador digital no contexto das Eleições de 2026.
+
+INFLUENCIADOR: ${inf.name} (@${inf.username ?? "—"}) — ${inf.platform} — ${inf.followerCount?.toLocaleString("pt-BR") ?? "?"} seguidores
+PUBLICADO EM: ${post.publishedAt ? new Date(post.publishedAt).toLocaleDateString("pt-BR") : "desconhecido"}
+PRÉ-CAMPANHA: ${post.isPreCampaign ? "SIM (antes de 16/08/2026)" : "NÃO"}
+URL: ${post.postUrl ?? "não informada"}
+CAPTION: ${post.caption ?? "(sem texto)"}
+
+ANALISE E RESPONDA EM JSON VÁLIDO com os seguintes campos:
+{
+  "hasPoliticalContent": boolean,
+  "politicalContentScore": 0-100,
+  "isDisguisedAd": boolean,
+  "disguisedAdScore": 0-100,
+  "legalClassification": "IRREGULAR"|"SUSPEITA"|"REGULAR"|"AGUARDANDO",
+  "legalBasis": "artigos infringidos (ex: Art. 36 §3º Lei 9504/97, Res. TSE 23.755/2026)",
+  "legalNotes": "fundamentação em até 3 parágrafos",
+  "riskAssessment": "BAIXO"|"MEDIO"|"ALTO"|"CRITICO",
+  "summary": "resumo da análise em 2 frases"
+}`;
+  let analysis = "";
+  try {
+    const resp = await ai.run("@cf/meta/llama-3.1-8b-instruct", {
+      messages: [{ role: "user", content: prompt }],
+      max_tokens: 800,
+    }) as { response?: string };
+    analysis = resp?.response ?? "";
+    // Try to parse and apply JSON fields
+    const jsonMatch = analysis.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]);
+      await db.update(schema.influencerPost).set({
+        hasPoliticalContent: !!parsed.hasPoliticalContent,
+        politicalContentScore: parsed.politicalContentScore ?? 0,
+        isDisguisedAd: !!parsed.isDisguisedAd,
+        disguisedAdScore: parsed.disguisedAdScore ?? 0,
+        legalClassification: parsed.legalClassification ?? "AGUARDANDO",
+        legalBasis: parsed.legalBasis ?? null,
+        legalNotes: parsed.legalNotes ?? null,
+        aiAnalysis: analysis,
+        aiAnalyzedAt: new Date(),
+        updatedAt: new Date(),
+      }).where(eq(schema.influencerPost.id, postId));
+      // Update influencer risk score based on all posts
+      const allPosts = await db.select({ politicalContentScore: schema.influencerPost.politicalContentScore, disguisedAdScore: schema.influencerPost.disguisedAdScore })
+        .from(schema.influencerPost).where(eq(schema.influencerPost.influencerId, influencerId));
+      const avgRisk = allPosts.length > 0
+        ? allPosts.reduce((s, p) => s + Math.max(p.politicalContentScore ?? 0, p.disguisedAdScore ?? 0), 0) / allPosts.length
+        : 0;
+      const riskLevel = avgRisk >= 75 ? "CRITICO" : avgRisk >= 50 ? "ALTO" : avgRisk >= 25 ? "MEDIO" : "BAIXO";
+      await db.update(schema.influencer).set({ riskScore: avgRisk, riskLevel: riskLevel as typeof schema.influencer.riskLevel._.data, updatedAt: new Date() })
+        .where(eq(schema.influencer.id, influencerId));
+      return c.json({ ...parsed, aiAnalysis: analysis });
+    }
+  } catch (e) { /* ignore parse errors */ }
+  await db.update(schema.influencerPost).set({ aiAnalysis: analysis, aiAnalyzedAt: new Date(), updatedAt: new Date() }).where(eq(schema.influencerPost.id, postId));
+  return c.json({ aiAnalysis: analysis });
+});
+
+// Ad Library
+v1.get("/influencers/:id/ad-library", requireScope("read"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = c.req.param("id");
+  const data = await db.select().from(schema.influencerAdLibrary).where(eq(schema.influencerAdLibrary.influencerId, id)).orderBy(desc(schema.influencerAdLibrary.collectedAt));
+  return c.json(data);
+});
+
+v1.post("/influencers/:id/ad-library", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const id = crypto.randomUUID();
+  const body = await c.req.json();
+  await db.insert(schema.influencerAdLibrary).values({ id, influencerId: c.req.param("id"), ...body, createdAt: new Date(), collectedAt: new Date() });
+  return c.json({ id }, 201);
+});
+
+v1.delete("/influencers/:id/ad-library/:adId", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.influencerAdLibrary).where(eq(schema.influencerAdLibrary.id, c.req.param("adId")));
+  return c.json({ ok: true });
+});
+
+// Reports
+v1.get("/influencers/:id/reports", requireScope("read"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const data = await db.select().from(schema.influencerReport).where(eq(schema.influencerReport.influencerId, c.req.param("id"))).orderBy(desc(schema.influencerReport.createdAt));
+  return c.json(data);
+});
+
+v1.post("/influencers/:id/reports", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const rid = crypto.randomUUID();
+  const body = await c.req.json();
+  const influencerId = c.req.param("id");
+  // If body has no reportBody, generate via AI
+  if (!body.reportBody && body.generateAI) {
+    const [inf] = await db.select().from(schema.influencer).where(eq(schema.influencer.id, influencerId));
+    const posts = await db.select().from(schema.influencerPost)
+      .where(and(eq(schema.influencerPost.influencerId, influencerId), eq(schema.influencerPost.legalClassification, "IRREGULAR")))
+      .orderBy(desc(schema.influencerPost.publishedAt)).limit(5);
+    const ai = c.env.AI;
+    const prompt = `Você é um advogado eleitoral brasileiro. Redija uma representação eleitoral ao TSE sobre o seguinte caso de propaganda eleitoral irregular por influenciador digital:
+
+INFLUENCIADOR: ${inf?.name ?? "?"} (@${inf?.username ?? "?"}) — ${inf?.platform ?? "?"} — ${inf?.followerCount?.toLocaleString("pt-BR") ?? "?"} seguidores
+
+POSTS IRREGULARES (${posts.length} encontrados):
+${posts.map((p, i) => `${i+1}. URL: ${p.postUrl ?? "não informada"} | Data: ${p.publishedAt ? new Date(p.publishedAt).toLocaleDateString("pt-BR") : "?"} | Base: ${p.legalBasis ?? "a definir"}`).join("\n")}
+
+Redija a representação completa com: qualificação do representado, exposição dos fatos, fundamentação jurídica (Lei 9.504/97 arts. 36 §3º, 57-C; Res. TSE 23.755/2026), pedido. Tom formal, linguagem jurídica.`;
+    try {
+      const resp = await ai.run("@cf/meta/llama-3.1-8b-instruct", { messages: [{ role: "user", content: prompt }], max_tokens: 1200 }) as { response?: string };
+      body.reportBody = resp?.response ?? "";
+    } catch { body.reportBody = ""; }
+  }
+  await db.insert(schema.influencerReport).values({ id: rid, influencerId, ...body, generatedAt: new Date(), createdAt: new Date(), updatedAt: new Date() });
+  return c.json({ id: rid }, 201);
+});
+
+v1.put("/influencers/:id/reports/:reportId", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const body = await c.req.json();
+  await db.update(schema.influencerReport).set({ ...body, updatedAt: new Date() }).where(eq(schema.influencerReport.id, c.req.param("reportId")));
+  return c.json({ ok: true });
+});
+
+v1.delete("/influencers/:id/reports/:reportId", requireScope("write"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  await db.delete(schema.influencerReport).where(eq(schema.influencerReport.id, c.req.param("reportId")));
+  return c.json({ ok: true });
+});
+
+// All posts across influencers (for global views)
+v1.get("/influencer-posts", requireScope("read"), async (c) => {
+  const db = drizzle(c.env.DB, { schema });
+  const { legalClassification, reviewStatus, platform, page = "1", limit = "50" } = c.req.query();
+  const pg = paginate(null, Number(page), Number(limit));
+  const conds: ReturnType<typeof eq>[] = [];
+  if (legalClassification) conds.push(eq(schema.influencerPost.legalClassification, legalClassification as typeof schema.influencerPost.legalClassification._.data));
+  if (reviewStatus) conds.push(eq(schema.influencerPost.reviewStatus, reviewStatus as typeof schema.influencerPost.reviewStatus._.data));
+  if (platform) conds.push(eq(schema.influencerPost.platform, platform as typeof schema.influencerPost.platform._.data));
+  const [data, totals] = await Promise.all([
+    db.select().from(schema.influencerPost).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.influencerPost.publishedAt)).limit(pg.limit).offset(pg.offset),
+    db.select({ count: count() }).from(schema.influencerPost).where(conds.length ? and(...conds) : undefined),
+  ]);
+  return c.json(paginatedResponse(data, totals[0].count, pg.page, pg.limit));
+});
+
 export default v1;

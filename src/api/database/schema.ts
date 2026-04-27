@@ -1069,3 +1069,153 @@ export const simulatorResult = sqliteTable("simulator_result", {
   index("idx_sim_result_session").on(t.sessionId),
   index("idx_sim_result_round").on(t.roundIndex),
 ]);
+
+// =========================================================
+// MÓDULO INFLUENCIADORES — Monitoramento de infrações eleitorais
+// =========================================================
+
+export const influencer = sqliteTable("influencer", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  username: text("username"),
+  platform: text("platform", {
+    enum: ["INSTAGRAM", "TIKTOK", "YOUTUBE", "X", "FACEBOOK", "KWAI", "THREADS"],
+  }).notNull().default("INSTAGRAM"),
+  profileUrl: text("profile_url"),
+  profileImageUrl: text("profile_image_url"),
+  bio: text("bio"),
+  followerCount: integer("follower_count"),
+  followingCount: integer("following_count"),
+  engagementRate: real("engagement_rate"),
+  avgViews: real("avg_views"),
+  avgLikes: real("avg_likes"),
+  avgComments: real("avg_comments"),
+  location: text("location"),
+  verified: integer("verified", { mode: "boolean" }).notNull().default(false),
+  riskScore: real("risk_score").notNull().default(0),
+  riskLevel: text("risk_level", { enum: ["BAIXO", "MEDIO", "ALTO", "CRITICO"] }).notNull().default("BAIXO"),
+  monitoringStatus: text("monitoring_status", { enum: ["ATIVO", "SUSPENSO", "ARQUIVADO"] }).notNull().default("ATIVO"),
+  linkedCandidacyId: text("linked_candidacy_id").references(() => candidacy.id, { onDelete: "set null" }),
+  linkedPartyId: text("linked_party_id").references(() => party.id, { onDelete: "set null" }),
+  notes: text("notes"),
+  lastScrapedAt: integer("last_scraped_at", { mode: "timestamp" }),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_influencer_platform").on(t.platform),
+  index("idx_influencer_risk_level").on(t.riskLevel),
+  index("idx_influencer_monitoring_status").on(t.monitoringStatus),
+  index("idx_influencer_candidacy").on(t.linkedCandidacyId),
+]);
+
+export const influencerPost = sqliteTable("influencer_post", {
+  id: text("id").primaryKey(),
+  influencerId: text("influencer_id").notNull().references(() => influencer.id, { onDelete: "cascade" }),
+  platform: text("platform", {
+    enum: ["INSTAGRAM", "TIKTOK", "YOUTUBE", "X", "FACEBOOK", "KWAI", "THREADS"],
+  }).notNull(),
+  postUrl: text("post_url"),
+  externalPostId: text("external_post_id"),
+  caption: text("caption"),
+  publishedAt: integer("published_at", { mode: "timestamp" }),
+  mediaType: text("media_type", { enum: ["VIDEO", "IMAGE", "REEL", "STORY", "TWEET", "SHORT"] }).notNull().default("IMAGE"),
+  views: integer("views"),
+  likes: integer("likes"),
+  comments: integer("comments"),
+  shares: integer("shares"),
+  reach: integer("reach"),
+  engagementRate: real("engagement_rate"),
+  // Análise de conteúdo
+  hasPoliticalContent: integer("has_political_content", { mode: "boolean" }).notNull().default(false),
+  politicalContentScore: real("political_content_score").default(0),
+  isDisguisedAd: integer("is_disguised_ad", { mode: "boolean" }).notNull().default(false),
+  disguisedAdScore: real("disguised_ad_score").default(0),
+  semanticSimilarityScore: real("semantic_similarity_score").default(0),
+  hasDisclosure: integer("has_disclosure", { mode: "boolean" }).notNull().default(false),
+  disclosureText: text("disclosure_text"),
+  isPreCampaign: integer("is_pre_campaign", { mode: "boolean" }).notNull().default(false),
+  // Classificação jurídica
+  legalClassification: text("legal_classification", {
+    enum: ["IRREGULAR", "SUSPEITA", "REGULAR", "AGUARDANDO"],
+  }).notNull().default("AGUARDANDO"),
+  legalBasis: text("legal_basis"),
+  legalNotes: text("legal_notes"),
+  // Preservação
+  preservedAt: integer("preserved_at", { mode: "timestamp" }),
+  preservedHash: text("preserved_hash"),
+  preservedSnapshotUrl: text("preserved_snapshot_url"),
+  // Revisão
+  reviewStatus: text("review_status", {
+    enum: ["PENDENTE", "APROVADO", "REJEITADO", "ESCALADO"],
+  }).notNull().default("PENDENTE"),
+  reviewedBy: text("reviewed_by"),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp" }),
+  reviewNotes: text("review_notes"),
+  // IA
+  aiAnalysis: text("ai_analysis"),
+  aiAnalyzedAt: integer("ai_analyzed_at", { mode: "timestamp" }),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_inf_post_influencer").on(t.influencerId),
+  index("idx_inf_post_platform").on(t.platform),
+  index("idx_inf_post_legal").on(t.legalClassification),
+  index("idx_inf_post_review").on(t.reviewStatus),
+  index("idx_inf_post_published").on(t.publishedAt),
+]);
+
+export const influencerAdLibrary = sqliteTable("influencer_ad_library", {
+  id: text("id").primaryKey(),
+  influencerId: text("influencer_id").notNull().references(() => influencer.id, { onDelete: "cascade" }),
+  platform: text("platform", {
+    enum: ["INSTAGRAM", "TIKTOK", "YOUTUBE", "X", "FACEBOOK", "KWAI", "THREADS"],
+  }).notNull(),
+  externalAdId: text("external_ad_id"),
+  adTitle: text("ad_title"),
+  adBody: text("ad_body"),
+  adImageUrl: text("ad_image_url"),
+  advertiserName: text("advertiser_name"),
+  sponsorName: text("sponsor_name"),
+  startDate: integer("start_date", { mode: "timestamp" }),
+  endDate: integer("end_date", { mode: "timestamp" }),
+  impressionsLow: integer("impressions_low"),
+  impressionsHigh: integer("impressions_high"),
+  spendLow: real("spend_low"),
+  spendHigh: real("spend_high"),
+  currency: text("currency").default("BRL"),
+  targetingAgeMin: integer("targeting_age_min"),
+  targetingAgeMax: integer("targeting_age_max"),
+  targetingGender: text("targeting_gender"),
+  targetingLocations: text("targeting_locations"),
+  topics: text("topics"),
+  electionRelated: integer("election_related", { mode: "boolean" }).notNull().default(false),
+  collectedAt: integer("collected_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_inf_ad_influencer").on(t.influencerId),
+  index("idx_inf_ad_platform").on(t.platform),
+  index("idx_inf_ad_election").on(t.electionRelated),
+]);
+
+export const influencerReport = sqliteTable("influencer_report", {
+  id: text("id").primaryKey(),
+  influencerId: text("influencer_id").notNull().references(() => influencer.id, { onDelete: "cascade" }),
+  postId: text("post_id").references(() => influencerPost.id, { onDelete: "set null" }),
+  reportType: text("report_type", {
+    enum: ["REPRESENTACAO_TSE", "NOTICIA_CRIME", "RELATORIO_INTERNO"],
+  }).notNull().default("REPRESENTACAO_TSE"),
+  reportTitle: text("report_title").notNull(),
+  reportBody: text("report_body").notNull().default(""),
+  legalBasis: text("legal_basis"),
+  evidenceHash: text("evidence_hash"),
+  attachments: text("attachments").default("[]"),
+  status: text("status", { enum: ["RASCUNHO", "FINALIZADO", "ENVIADO"] }).notNull().default("RASCUNHO"),
+  generatedBy: text("generated_by"),
+  generatedAt: integer("generated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [
+  index("idx_inf_report_influencer").on(t.influencerId),
+  index("idx_inf_report_type").on(t.reportType),
+  index("idx_inf_report_status").on(t.status),
+]);
